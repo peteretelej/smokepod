@@ -177,4 +177,22 @@ func TestCLI_Draft(t *testing.T) {
 		t.Fatal(text)
 	}
 	runCheckCLI(t, cli, 1, "check", "--suite", proposal, "--target", damaged)
+	// Case ID "--" works both space-separated and with "=", with --json and literal args.
+	for i, flagArgs := range [][]string{
+		{"--case", "--", "--json", "--", "echo", "hi"},
+		{"--case=--", "--json", "--", "echo", "hi"},
+	} {
+		dashOut := fmt.Sprintf("%s-dash-%d", out, i)
+		r := machineCheck(t, cli, 0, append([]string{"draft", "--target", target, "--out", dashOut}, flagArgs...)...)
+		if len(r.Results) != 1 || r.Results[0].ID != "--" {
+			t.Fatalf("case %d: unexpected report %+v", i, r)
+		}
+		runCheckCLI(t, cli, 0, "check", "--suite", dashOut, "--target", target, "--case", "--")
+	}
+	// Space-separated "--" case ID also works in --suite mode without a literal separator.
+	suiteOut := out + "-dash-suite"
+	r := machineCheck(t, cli, 0, "draft", "--suite", out+"-dash-0", "--target", target, "--out", suiteOut, "--case", "--", "--json")
+	if len(r.Results) != 1 || r.Results[0].ID != "--" {
+		t.Fatalf("suite mode double-dash case: %+v", r)
+	}
 }

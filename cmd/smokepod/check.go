@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -81,7 +80,8 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE)
 	defer stop()
 	if args[1] == "draft" {
-		if i := slices.Index(args, "--"); i >= 0 {
+		if i := draftSeparator(root.Command("draft"), args[2:]); i >= 0 {
+			i += 2
 			x.args = args[i+1:]
 			args = args[:i]
 		}
@@ -139,6 +139,25 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 		return writeCheck(append(data, '\n'), code)
 	}
 	return writeCheck([]byte(x.render(args[1])), code)
+}
+
+// Skip separate values of draft's string flags so a value of "--" does not
+// prematurely end flag parsing before the literal-argument separator.
+func draftSeparator(cmd *cli.Command, args []string) int {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			return i
+		}
+		arg, flag := strings.CutPrefix(args[i], "-")
+		if !flag || arg == "" {
+			continue
+		}
+		name, _, assigned := strings.Cut(strings.TrimPrefix(arg, "-"), "=")
+		if _, ok := cmd.Value(name).(string); ok && !assigned {
+			i++
+		}
+	}
+	return -1
 }
 
 // A parse error can stop urfave before a later JSON flag. Skip values
