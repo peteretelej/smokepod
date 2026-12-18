@@ -1,0 +1,55 @@
+//go:build unix
+
+package smokepod
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+func assertStopped(t *testing.T, pid int) {
+	t.Helper()
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("PID %d still present: %v", pid, err)
+	}
+}
+
+func TestCheckUnsafeFiles(t *testing.T) {
+	target := checkTarget(t, "")
+	pipe := checked(t, target, checkSuite(t, `{"id":"pipe","args":["pipe"],"expect":{"files":{"report":{"absent":true}}}}`))
+	if pipe.Passed() || pipe.Results[0].Files["report"].Kind != "special" {
+		t.Fatal(pipe)
+	}
+	sentinel := suiteWrite(t, suiteTemp(t), "sentinel", "private contents")
+	encoded, _ := json.Marshal(sentinel)
+	for _, arg := range []string{"link", "hardlink", "signal", "unreadable"} {
+		if arg == "unreadable" && os.Geteuid() == 0 {
+			continue
+		}
+		dir := checkSuite(t, fmt.Sprintf(`{"id":"unexpected","args":["%s",%s],"expect":{"files":{"report":{"absent":true}}}}`, arg, encoded))
+		r, err := checkRun(t, t.Context(), CheckOptions{Suite: dir, Target: target})
+		b, _ := json.Marshal(r)
+		if err == nil || len(r.Results) != 0 || strings.Contains(string(b), "private contents") {
+			t.Fatalf("%s: %s, %v", arg, b, err)
+		}
+	}
+	dir := checkSuite(t, `{"id":"case","args":[]}`)
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{alias, sentinel} {
+		if _, err := checkRun(t, t.Context(), CheckOptions{Target: path, Suite: dir}); err == nil {
+			t.Fatal(path)
+		}
+	}
+	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "private contents" {
+		t.Fatal("external sentinel changed")
+	}
+}

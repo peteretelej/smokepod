@@ -98,6 +98,16 @@ func splitSuitePath(path string) (string, []string, error) {
 }
 
 func openSuite(path string) (*os.Root, string, error) {
+	root, name, err := openLocalPath(path)
+	if name == "" && err == nil {
+		name = "suite.json"
+	}
+	return root, name, err
+}
+
+// A directory returns itself with an empty leaf. Only the suite loader
+// supplies a default filename.
+func openLocalPath(path string) (*os.Root, string, error) {
 	anchor, parts, err := splitSuitePath(path)
 	if err != nil {
 		return nil, "", err
@@ -129,7 +139,7 @@ func openSuite(path string) (*os.Root, string, error) {
 		}
 		root = next
 	}
-	return root, "suite.json", nil
+	return root, "", nil
 }
 
 func suiteDirectory(parent *os.Root, name string, before os.FileInfo) (*os.Root, error) {

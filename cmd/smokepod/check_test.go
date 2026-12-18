@@ -1,0 +1,142 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/peteretelej/smokepod/pkg/smokepod"
+)
+
+func buildCheckCLI(t *testing.T, command, behavior string) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "test app.exe")
+	cmd := exec.Command("go", "build", "-o", exe, "-ldflags=-X main.behavior="+behavior, command)
+	if data, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, data)
+	}
+	return exe
+}
+
+func runCheckCLI(t *testing.T, exe string, code int, args ...string) string {
+	t.Helper()
+	var suite string
+	var before smokepod.Inventory
+	if n := slices.Index(args, "--suite"); n >= 0 && n < len(args)-1 {
+		suite = args[n+1]
+		before, _ = smokepod.ResolveSuite(suite, runtime.GOOS, "")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		t.Fatal(err)
+	}
+	if cmd.ProcessState.ExitCode() != code || stdout.Len() > 65536 || stderr.Len() > 4096 {
+		t.Fatalf("%q exit %d want %d, stdout %.1024s stderr %.1024s", args, cmd.ProcessState.ExitCode(), code, stdout.String(), stderr.String())
+	}
+	if suite != "" {
+		after, _ := smokepod.ResolveSuite(suite, runtime.GOOS, "")
+		if !reflect.DeepEqual(before, after) {
+			t.Fatal("suite changed")
+		}
+	}
+	return stdout.String()
+}
+
+func machineCheck(t *testing.T, exe string, code int, args ...string) smokepod.Report {
+	t.Helper()
+	raw := runCheckCLI(t, exe, code, args...)
+	var report smokepod.Report
+	if err := json.Unmarshal([]byte(raw), &report); err != nil || report.Version != 1 || report.Results == nil || report.Errors == nil || report.Cases == nil || (code >= 2) != (len(report.Errors) > 0) {
+		t.Fatalf("invalid report: %v, %.1024s", err, raw)
+	}
+	return report
+}
+
+func TestCLI_Check(t *testing.T) {
+	cli := buildCheckCLI(t, ".", "")
+	good := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "")
+	broken := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "truncate")
+	suite := filepath.Join("..", "..", "examples", "check")
+	base := []string{"check", "--suite", suite, "--target", good}
+	if out := runCheckCLI(t, cli, 0, base...); !strings.Contains(out, "pass import.missing") {
+		t.Fatal(out)
+	}
+	if !machineCheck(t, cli, 0, append(base, "--json")...).Passed() {
+		t.Fatal("expected complete pass")
+	}
+	bad := []string{"check", "--suite", suite, "--target", broken, "--case", "import.missing"}
+	out := runCheckCLI(t, cli, 1, bad...)
+	for _, word := range []string{"fail import.missing", "files/report", "expected", `"saved\n"`, "observed", `""`, fmt.Sprintf("rerun: smokepod check --suite '%s' --target '%s' --case 'import.missing'", suite, broken)} {
+		if !strings.Contains(out, word) {
+			t.Fatalf("missing %q in %s", word, out)
+		}
+	}
+	fail := machineCheck(t, cli, 1, append(bad, "--json")...)
+	if len(fail.Results) != 1 || fail.Results[0].Status != "fail" || len(fail.Results[0].Differences) != 1 || fail.Results[0].Differences[0].Field != "files/report" {
+		t.Fatal(fail)
+	}
+	for _, tail := range [][]string{
+		{"--case", "", "--json"}, {"--case=", "--json"}, {"--case", "import.missing", "--case", "import.missing", "--json"},
+		{"--unknown", "--json"}, {"--json", "--case"}, {"--help", "--json"}, {"--json", "--json"}, {"--case", "unknown", "--json"},
+	} {
+		report := machineCheck(t, cli, 2, append(base, tail...)...)
+		if len(report.Results) != 0 || report.Errors[0].Partial != nil {
+			t.Fatal("unexpected launch")
+		}
+	}
+	machineCheck(t, cli, 2, "check", "--suite", suite, "--target", good+".missing", "--json")
+	invalid := filepath.Join(filepath.Dir(cli), "invalid.exe")
+	if err := os.WriteFile(invalid, []byte("invalid native executable"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fault := machineCheck(t, cli, 3, "check", "--suite", suite, "--target", invalid, "--json")
+	if len(fault.Results) != 0 || fault.Errors[0].Case.ID != "import.missing" {
+		t.Fatal(fault)
+	}
+}
+
+func TestCLI_Draft(t *testing.T) {
+	cli := buildCheckCLI(t, ".", "")
+	target := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "")
+	out := filepath.Join(filepath.Dir(cli), "draft")
+	literal := []string{"echo", "", "--", "--help", "--json", "--case", "-x", "*.go", "x y", "a\"b", "c:\\"}
+	args := append([]string{"draft", "--target", target, "--out", out, "--case", "demo", "--"}, literal...)
+	if text := runCheckCLI(t, cli, 0, args...); !strings.Contains(text, "wrote editable draft") {
+		t.Fatal(text)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "suite.json"))
+	var suite struct{ Cases []struct{ Args []string } }
+	if err != nil || json.Unmarshal(data, &suite) != nil || len(suite.Cases) != 1 || !slices.Equal(literal, suite.Cases[0].Args) {
+		t.Fatalf("changed arguments %s, %v", data, err)
+	}
+	runCheckCLI(t, cli, 0, "check", "--suite", out, "--target", target)
+	runCheckCLI(t, cli, 2, args...)
+	damaged := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "truncate")
+	proposal := out + "2"
+	text := runCheckCLI(t, cli, 0, "draft", "--suite", filepath.Join("..", "..", "examples", "check"), "--target", damaged, "--case", "import.missing", "--out", proposal)
+	if !strings.Contains(text, "file effect (not accepted) files/report") {
+		t.Fatal(text)
+	}
+	runCheckCLI(t, cli, 1, "check", "--suite", proposal, "--target", damaged)
+}

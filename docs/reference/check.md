@@ -1,4 +1,20 @@
-# JSON suites
+# Check a native executable
+
+```sh
+smokepod check --suite smoke --target ./myapp
+smokepod check --suite smoke --target ./myapp --case import.missing --json
+```
+
+On Windows spell the executable name in full, for example `./myapp.exe`.
+Give an absolute path or a relative path with a directory. Smokepod never
+searches PATH or tries another extension. Omit `--case` to run every
+enabled case for this platform. Empty and repeated selectors are invalid.
+
+Try the [working example](../../examples/check/) to see how a correct
+error message can accompany data loss. The [Go library](../library.md)
+exposes the same operation.
+
+## JSON suites
 
 A suite states what a command must do. Write `suite.json` in a directory of
 your choice. The [draft 2020-12 schema](../../schemas/suite.schema.json)
@@ -130,6 +146,115 @@ counted lists and sorted map keys. It excludes absolute locations, time
 and executable identity. Moving an unchanged suite keeps all three
 identities. Changing line endings or removing a final newline changes
 byte identity.
+
+## What runs
+
+The checker resolves the whole selection and prepares all workspaces
+before starting a command. Each case starts in a separate working
+directory containing just its inputs. Home and temporary directories
+start empty. The target receives literal arguments, the specified stdin
+followed by EOF, separate stdout and stderr, a C locale and per-case
+home and temporary paths. Windows also gets SystemRoot. No command
+string, PATH search, version probe or setup script runs.
+
+Use a self-contained executable. Smokepod pins its path, file identity
+and SHA-256, copies it exclusively under its original filename in a
+private directory and checks the original and staged identities across
+launch. Keep the original stable. Links, batch files and non-executable
+Unix paths fail. Programs that need files alongside the original
+executable, inherited environment settings or a shell need a different
+execution environment.
+
+Cases run one at a time. The checker drains both streams, stops remaining
+members of the Unix process group or Windows job, and inspects every
+required file. It compares bytes exactly, including binary data, CRLF
+and trailing newlines. An empty regular file, missing file, directory
+and special file are distinct. Only confirmed absence satisfies
+`{"absent":true}`. Unreadable files, unsafe parents, links and unverifiable
+observations are run errors. Unlisted additions are ignored.
+
+The run has a two-minute deadline. Each case gets up to ten seconds
+within it. Process teardown, pipe drain and final file inspection each
+have a two-second allowance, including after cancellation. Workspace
+cleanup taking over two seconds also fails the run. Local filesystem
+operations must return for cleanup to finish. Use operating-system
+quotas and an external deadline for untrusted workloads.
+
+| Resource | Limit |
+| --- | --- |
+| Executable | 256 MiB |
+| Unix arguments | Below 128 KiB including staged path and 9 bytes per argument |
+| Windows command line | Below 32,767 UTF-16 code units |
+| Each stream and checked file | 8 MiB |
+| Observed streams and files combined | 64 MiB per run |
+| JSON report | 16 MiB including space reserved for errors |
+| Windows job | 32 active processes |
+
+Unix uses a dedicated process group and checks for inheritable file
+descriptors. Keep other descriptors close-on-exec. Windows requires job
+assignment at process creation. These controls cover ordinary local
+programs. They do not isolate a hostile process with the same account,
+access to the host or the ability to escape the group. Use a separate
+security boundary for untrusted code. Isolate credentials, approved
+sources, collector, reports and logs. Limit memory, disk, processes
+and CPU externally. Use local storage with stable paths. Keep secrets
+out of cases and target output, which can appear in evidence.
+
+## Results
+
+| Smokepod exit | Meaning |
+| --- | --- |
+| 0 | Every selected case passed |
+| 1 | At least one completed mismatch, with no run errors |
+| 2 | Invalid flags, suite, selection or target configuration |
+| 3 | Execution, observation, cleanup or report failure |
+
+An expected nonzero target exit can pass. A mismatch leaves subsequent
+cases eligible. A run error stops execution and takes precedence over a
+mismatch. A signal, timeout, missing result or truncated observation
+cannot satisfy an expected exit.
+
+`--json` writes a single version 1 object on stdout, including on
+invocation errors. Check the process exit as well. A failed output
+channel can leave incomplete data.
+
+- `os`, `arch`, `suiteDigest`, `planDigest`, `references` and `cases`
+  identify the native selection. `target` carries the resolved path
+  and SHA-256 of the original.
+- `results` contains completed cases in order. Each has `id`, `variant`,
+  `platform`, `status` (`pass` or `fail`), `launch` (staged path, PID and
+  SHA-256), `exit`, `stdout`, `stderr`, `files` and `differences`.
+  Differences pair `expected` with `actual` for a `field` such as
+  `files/report`. Byte evidence includes `kind`, byte count, SHA-256
+  and an escaped preview of the first 128 bytes. Grading uses full bytes.
+- `errors` contains a stage and message, plus case identity and partial
+  observations where available. Missing observations have no entry.
+  Observed absence has `kind` equal to `absent`. A failed launch never
+  creates a completed result.
+
+Treat report contents as untrusted data when presenting them in CI.
+
+## Record an editable draft
+
+```sh
+smokepod draft --target ./myapp --case greet --out proposed -- greet world
+smokepod draft --suite smoke --target ./myapp --case greet --out revised
+```
+
+The first form passes everything after `--` literally. The second
+reuses the selected case and compares against its existing expectations,
+including referenced bytes. Choose a fresh directory under an existing
+parent outside your suite, targets and legacy stores. Each invocation
+creates a single editable `suite.json` and any necessary byte files.
+Smokepod validates the complete proposal and refuses to overwrite an
+existing destination. An exit outside 0 through 255 cannot be recorded.
+
+Draft exits 0 after publication, even if the observation differed.
+Review exit and both streams, including any failure diagnostic.
+Draft preserves input and file rules and reports file differences
+separately. A recorded diagnostic can still describe a bug. Run
+`check` on the proposal and review the file effects before copying any
+changes into your suite. Checks never discover or approve drafts.
 
 ## Existing suites
 

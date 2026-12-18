@@ -1,0 +1,168 @@
+package smokepod
+
+import (
+	"bytes"
+	"fmt"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+// Report is the evidence for one native selection. Assertion failures are
+// completed results. A run error can leave a partial observation instead.
+type Report struct {
+	Version int    `json:"version"`
+	OS      string `json:"os"`
+	Arch    string `json:"arch"`
+	Inventory
+	Target  TargetIdentity `json:"target"`
+	Results []CheckResult  `json:"results"`
+	Errors  []ReportError  `json:"errors"`
+}
+
+type TargetIdentity struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+}
+
+type Launch struct {
+	TargetIdentity
+	PID int `json:"pid"`
+}
+
+type CaseKey struct {
+	ID       string `json:"id"`
+	Variant  string `json:"variant"`
+	Platform string `json:"platform"`
+}
+
+func (c SelectedCase) key() CaseKey { return CaseKey{c.ID, c.Variant, c.Platform} }
+
+type CheckResult struct {
+	CaseKey
+	Status string `json:"status"`
+	Observation
+	Differences []Difference `json:"differences"`
+}
+
+type Observation struct {
+	Launch *Launch             `json:"launch,omitempty"`
+	Exit   *int                `json:"exit,omitempty"`
+	Signal string              `json:"signal,omitempty"`
+	Stdout *Evidence           `json:"stdout,omitempty"`
+	Stderr *Evidence           `json:"stderr,omitempty"`
+	Files  map[string]Evidence `json:"files"`
+}
+
+// Evidence carries a bounded quoted preview. An observed absent file has
+// kind "absent". An unobserved path has no entry in Files.
+type Evidence struct {
+	Kind    string `json:"kind"`
+	Bytes   int    `json:"bytes"`
+	SHA256  string `json:"sha256,omitempty"`
+	Preview string `json:"preview,omitempty"`
+}
+
+type Difference struct {
+	Field    string   `json:"field"`
+	Expected Evidence `json:"expected"`
+	Actual   Evidence `json:"actual"`
+}
+
+type ReportError struct {
+	Stage   string       `json:"stage"`
+	Message string       `json:"message"`
+	Case    *CaseKey     `json:"case,omitempty"`
+	Partial *Observation `json:"partial,omitempty"`
+}
+
+func newReport() Report {
+	return Report{Version: 1, OS: runtime.GOOS, Arch: runtime.GOARCH, Inventory: Inventory{References: map[string]string{}, Cases: []SelectedCase{}}, Results: []CheckResult{}, Errors: []ReportError{}}
+}
+
+func (r *Report) issue(stage string, err error, key *CaseKey, partial *Observation) {
+	message := strings.ToValidUTF8(err.Error(), "?")
+	r.Errors = append(r.Errors, ReportError{Stage: stage, Message: suiteExcerpt(message, 1024), Case: key, Partial: partial})
+}
+
+// InvalidCheck builds the same error envelope for CLI usage failures that
+// occur before the package can resolve a suite.
+func InvalidCheck(err error) Report {
+	r := newReport()
+	r.issue("configuration", err, nil, nil)
+	return r
+}
+
+func evidence(kind string, data []byte) Evidence {
+	e := Evidence{Kind: kind}
+	if kind == "file" || kind == "bytes" {
+		e.Bytes = len(data)
+		e.SHA256 = digest(data)
+		e.Preview = strconv.QuoteToASCII(string(data[:min(128, len(data))]))
+		if len(data) > 128 {
+			e.Preview += "..."
+		}
+	}
+	return e
+}
+
+func (r *CheckResult) compare(field, wantKind string, want []byte, kind string, data []byte) *Evidence {
+	equal := wantKind == kind && bytes.Equal(want, data)
+	actual := evidence(kind, data)
+	if !equal {
+		r.Differences = append(r.Differences, Difference{field, evidence(wantKind, want), actual})
+	}
+	return &actual
+}
+
+func (e *Evidence) hasBytes(kind string) bool {
+	return e != nil && e.Kind == kind && e.Bytes >= 0 && e.Bytes <= maxReferenceBytes && len(e.SHA256) == 64 && e.Preview != ""
+}
+
+func (r Report) complete() error {
+	if r.Version != 1 || !suitePlatform(r.OS) || r.Arch == "" || len(r.SuiteDigest) != 64 || len(r.PlanDigest) != 64 || r.Target.Path == "" || len(r.Target.SHA256) != 64 {
+		return fmt.Errorf("incomplete report identity")
+	}
+	if r.Errors == nil || len(r.Errors) != 0 || len(r.Cases) == 0 || len(r.Results) != len(r.Cases) {
+		return fmt.Errorf("incomplete selection")
+	}
+	seen := make(map[CaseKey]bool)
+	for i, c := range r.Cases {
+		result := r.Results[i]
+		if c.Platform != r.OS || c.ID == "" || seen[c.key()] || c.key() != result.CaseKey {
+			return fmt.Errorf("unexpected or duplicate result for %q", c.ID)
+		}
+		seen[c.key()] = true
+		if result.Launch == nil || result.Launch.PID <= 0 || result.Launch.Path == "" || result.Launch.SHA256 != r.Target.SHA256 ||
+			result.Exit == nil || result.Signal != "" || !result.Stdout.hasBytes("bytes") || !result.Stderr.hasBytes("bytes") ||
+			result.Files == nil || len(result.Files) != len(c.Files) || result.Differences == nil {
+			return fmt.Errorf("incomplete observation for %q", c.ID)
+		}
+		for path, req := range c.Files {
+			got := result.Files[path]
+			if !got.hasBytes("file") && got.Kind != "absent" && got.Kind != "directory" && got.Kind != "special" {
+				return fmt.Errorf("missing file evidence for %q", c.ID)
+			}
+			if result.Status == "pass" && (req.Absent && got.Kind != "absent" || !req.Absent && got.Kind != "file") {
+				return fmt.Errorf("inconsistent file evidence for %q", c.ID)
+			}
+		}
+		if result.Status != "pass" && result.Status != "fail" || (result.Status == "pass") != (len(result.Differences) == 0) {
+			return fmt.Errorf("inconsistent grade for %q", c.ID)
+		}
+	}
+	return nil
+}
+
+// Passed requires a complete, nonempty run without mismatches or errors.
+func (r Report) Passed() bool {
+	if r.complete() != nil {
+		return false
+	}
+	for _, result := range r.Results {
+		if result.Status != "pass" {
+			return false
+		}
+	}
+	return true
+}

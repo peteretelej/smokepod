@@ -1,0 +1,180 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"runtime"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/peteretelej/smokepod/pkg/smokepod"
+	"github.com/urfave/cli/v3"
+)
+
+type exactRun struct {
+	active bool
+	args   []string
+	opts   smokepod.CheckOptions
+	out    string
+	report smokepod.Report
+}
+
+func (x *exactRun) command(name string) *cli.Command {
+	cmd := &cli.Command{
+		Name: name, Usage: "Check a JSON suite against a native executable",
+		Flags: []cli.Flag{
+			&cli.StringFlag{Name: "suite", Usage: "Suite directory or JSON file", OnlyOnce: true},
+			&cli.StringFlag{Name: "target", Usage: "Explicit executable path", OnlyOnce: true},
+			&cli.StringFlag{Name: "case", Usage: "Exact case ID", OnlyOnce: true},
+			&cli.BoolFlag{Name: "json", Usage: "Print a versioned JSON report", OnlyOnce: true},
+		},
+		OnUsageError: func(_ context.Context, _ *cli.Command, err error, _ bool) error { return err },
+		Action:       x.action,
+	}
+	if name == "draft" {
+		cmd.Usage = "Record a single case in a new directory"
+		cmd.ArgsUsage = "--target PATH --case ID --out DIR (--suite PATH | -- [arguments...])"
+		cmd.Flags = append(cmd.Flags, &cli.StringFlag{Name: "out", Usage: "Fresh destination outside the suite", OnlyOnce: true})
+	}
+	return cmd
+}
+
+func (x *exactRun) action(ctx context.Context, cmd *cli.Command) error {
+	if !x.active {
+		return fmt.Errorf("use smokepod %s directly", cmd.Name)
+	}
+	if cmd.NArg() != 0 {
+		return fmt.Errorf("unexpected arguments (use -- for literal draft arguments)")
+	}
+	x.opts = smokepod.CheckOptions{Suite: cmd.String("suite"), Target: cmd.String("target"), Case: cmd.String("case")}
+	if cmd.IsSet("case") && x.opts.Case == "" {
+		return fmt.Errorf("--case must not be empty")
+	}
+	if cmd.IsSet("suite") && x.opts.Suite == "" {
+		return fmt.Errorf("--suite must not be empty")
+	}
+	var err error
+	if cmd.Name == "draft" {
+		x.out = cmd.String("out")
+		x.report, err = smokepod.Draft(ctx, smokepod.DraftOptions{Suite: x.opts.Suite, Target: x.opts.Target, Case: x.opts.Case, Out: x.out, Args: x.args})
+	} else {
+		x.report, err = smokepod.Check(ctx, x.opts)
+	}
+	return err
+}
+
+// Own the output boundary even when flag parsing or help stops urfave
+// before Action. Keep literal draft arguments out of flag parsing entirely.
+func (x *exactRun) run(root *cli.Command, args []string) int {
+	x.active = true
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE)
+	defer stop()
+	if args[1] == "draft" {
+		if i := slices.Index(args, "--"); i >= 0 {
+			x.args = args[i+1:]
+			args = args[:i]
+		}
+	}
+	machine := slices.ContainsFunc(args[2:], func(s string) bool { return s == "--json" || strings.HasPrefix(s, "--json=") && s != "--json=false" })
+	var help bytes.Buffer
+	root.Writer = &help
+	root.ErrWriter = &help
+	root.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+	err := root.Run(ctx, args)
+	code := exitSuccess
+	if x.report.Version == 0 {
+		if err == nil && !machine && help.Len() != 0 {
+			return writeCheck(help.Bytes(), exitSuccess)
+		}
+		if err == nil {
+			err = fmt.Errorf("provide the check or draft flags without --help")
+		}
+		x.report = smokepod.InvalidCheck(err)
+		code = exitConfigError
+	} else if err != nil {
+		code = exitRuntimeError
+		var usage *smokepod.UsageError
+		if errors.As(err, &usage) {
+			code = exitConfigError
+		}
+	} else if args[1] == "check" && !x.report.Passed() {
+		code = exitTestFailure
+	}
+	if machine {
+		data, err := json.Marshal(x.report, json.Deterministic(true))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "cannot encode report:", err)
+			return exitRuntimeError
+		}
+		return writeCheck(append(data, '\n'), code)
+	}
+	return writeCheck([]byte(x.render(args[1])), code)
+}
+
+func writeCheck(data []byte, code int) int {
+	_, err := os.Stdout.Write(data)
+	if err = errors.Join(err, os.Stdout.Close()); err != nil {
+		fmt.Fprintln(os.Stderr, "cannot write report:", err)
+		return exitRuntimeError
+	}
+	return code
+}
+
+func localQuote(s string) string {
+	escape := "'\\''"
+	if runtime.GOOS == "windows" {
+		escape = "''"
+	}
+	return "'" + strings.ReplaceAll(s, "'", escape) + "'"
+}
+
+func describe(e smokepod.Evidence) string {
+	if e.Kind == "exit" {
+		return e.Preview
+	}
+	if e.SHA256 == "" {
+		return e.Kind
+	}
+	return fmt.Sprintf("%s %s (%d bytes, sha256 %s)", e.Kind, e.Preview, e.Bytes, e.SHA256)
+}
+
+func (x *exactRun) render(command string) string {
+	var out strings.Builder
+	for _, result := range x.report.Results {
+		if command == "check" {
+			fmt.Fprintf(&out, "%s %s\n", result.Status, result.ID)
+		} else {
+			fmt.Fprintf(&out, "observed %s, exit %d\n", result.ID, *result.Exit)
+		}
+		for _, d := range result.Differences {
+			prefix := ""
+			if command == "draft" && strings.HasPrefix(d.Field, "files/") {
+				prefix = "file effect (not accepted) "
+			}
+			fmt.Fprintf(&out, "  %s%s expected %s, observed %s\n", prefix, d.Field, describe(d.Expected), describe(d.Actual))
+		}
+	}
+	for _, problem := range x.report.Errors {
+		if problem.Case != nil {
+			fmt.Fprintf(&out, "%s ", problem.Case.ID)
+		}
+		fmt.Fprintf(&out, "%s error %q\n", problem.Stage, problem.Message)
+	}
+	if command == "check" && !x.report.Passed() && x.opts.Suite != "" && x.opts.Target != "" {
+		fmt.Fprintf(&out, "rerun: smokepod check --suite %s --target %s", localQuote(x.opts.Suite), localQuote(x.opts.Target))
+		if x.opts.Case != "" {
+			fmt.Fprintf(&out, " --case %s", localQuote(x.opts.Case))
+		}
+		out.WriteByte('\n')
+	}
+	if command == "draft" && len(x.report.Errors) == 0 {
+		fmt.Fprintf(&out, "wrote editable draft in %q\n", x.out)
+	}
+	return out.String()
+}

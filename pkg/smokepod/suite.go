@@ -55,9 +55,9 @@ type suiteDocument struct {
 
 type suiteCase struct {
 	ID        string                `json:"id"`
-	Variant   *string               `json:"variant"`
-	Disabled  bool                  `json:"disabled"`
-	Platforms []string              `json:"platforms"`
+	Variant   *string               `json:"variant,omitzero"`
+	Disabled  bool                  `json:"disabled,omitzero"`
+	Platforms []string              `json:"platforms,omitzero"`
 	Args      []string              `json:"args"`
 	Stdin     suiteValue            `json:"stdin"`
 	Input     map[string]suiteValue `json:"input"`
@@ -104,6 +104,7 @@ type resolvedSuite struct {
 
 type resolvedCase struct {
 	SelectedCase
+	Platforms      []string
 	Args           []string
 	Stdin          []byte
 	Input          map[string][]byte
@@ -299,6 +300,7 @@ func (c suiteCase) validate() error {
 func (src *suiteSource) resolveCase(c suiteCase, platform string, selected bool) (resolvedCase, error) {
 	var r resolvedCase
 	r.ID, r.Platform, r.Args, r.Exit = c.ID, platform, c.Args, c.Expect.Exit
+	r.Platforms = c.Platforms
 	if c.Variant != nil {
 		r.Variant = *c.Variant
 	}

@@ -35,6 +35,41 @@ func main() {
 
 ## API Reference
 
+### Checking a native executable
+
+```go
+report, err := smokepod.Check(ctx, smokepod.CheckOptions{
+    Suite: "smoke", Target: "./myapp", Case: "import.missing",
+})
+if err != nil {
+    // report.Results still contains any completed cases.
+    return err
+}
+if !report.Passed() {
+    return fmt.Errorf("check failed: %v", report.Results)
+}
+```
+
+Use an empty `Case` to run every eligible case. Pass a context with the
+caller’s deadline or cancellation signal. Check returns a nil error for
+completed mismatches. Use `errors.As` with `*smokepod.UsageError` to
+distinguish an invalid invocation from an execution error. The
+[suite and report reference](reference/check.md) describes limits,
+platform support, trust requirements and the JSON fields.
+
+```go
+report, err := smokepod.Draft(ctx, smokepod.DraftOptions{
+    Target: "./myapp", Case: "greet", Out: "proposal",
+    Args: []string{"greet", "world"},
+})
+```
+
+For an existing case supply `Suite` and leave `Args` nil. For zero
+literal arguments supply `[]string{}`. A nil error means a new suite
+was published. The report describes differences against the original
+case or the empty defaults, including file effects excluded from the
+recording. Review it before adopting the draft.
+
 ### Running Tests
 
 ```go

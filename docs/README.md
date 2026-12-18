@@ -15,13 +15,12 @@ How-to guides:
   for parity with the conformance battery
 - [playwright.md](playwright.md): browser smoke tests
   with Playwright in Docker
-- [library.md](library.md): drive record/verify from Go
-  code
+- [library.md](library.md) covers check, draft and the existing Go flows
 
 Reference:
 
-- [reference/check.md](reference/check.md) covers JSON suites, exact bytes,
-  selection and file expectations
+- [reference/check.md](reference/check.md) covers check and draft, JSON
+  suites, file expectations, execution limits and reports
 - [reference/test-format.md](reference/test-format.md): the full
   `.test` file syntax: sections, commands, matching, directives
 - [reference/config-reference.md](reference/config-reference.md): all
