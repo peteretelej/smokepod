@@ -58,11 +58,13 @@ type mcpWire struct {
 	log       *MCPLaunch
 	sent      int
 	remaining *int64
+	partial   bool
 }
 
 type mcpFrame struct {
-	data []byte
-	more bool
+	data    []byte
+	more    bool
+	partial bool
 }
 
 // The queue holds at most one connection's bounded input. Keep reading
@@ -87,10 +89,9 @@ func readFrames(ctx context.Context, stdout *mcpStream, out chan<- mcpFrame) err
 			return fmt.Errorf("MCP frame count exceeded")
 		}
 		data := bytes.Clone(line[:len(line)-1])
-		// Wait only for a buffered line or a pending read error. A partial
-		// notification may need the next request before it finishes.
 		buffered, _ := reader.Peek(reader.Buffered())
-		out <- mcpFrame{data: data, more: stdout.terminal || bytes.IndexByte(buffered, '\n') >= 0}
+		more := stdout.terminal || bytes.IndexByte(buffered, '\n') >= 0
+		out <- mcpFrame{data: data, more: more, partial: !more && len(buffered) != 0}
 	}
 }
 
@@ -222,11 +223,20 @@ func validNotification(method string, params map[string]any) bool {
 	return true
 }
 
-func (m *mcpWire) receive(pending *MCPExchange, drain bool) (map[string]any, error) {
+type mcpReadMode uint8
+
+const (
+	mcpReady mcpReadMode = iota
+	mcpBeforeClose
+	mcpDrain
+)
+
+func (m *mcpWire) receive(pending *MCPExchange, mode mcpReadMode) (map[string]any, error) {
 	var result map[string]any
-	// Finish messages received alongside a reply before sending the next
-	// request or closing stdin. After closing, drain to EOF.
-	for more := false; pending != nil || more || drain || len(m.out) != 0; {
+	// A partial notification may need the next request to finish. Before
+	// closing stdin, wait for that line in case it is a ping needing a reply.
+	for more := false; pending != nil || more || len(m.out) != 0 ||
+		mode == mcpDrain || mode == mcpBeforeClose && m.partial; {
 		frame, ok := <-m.out
 		if !ok {
 			if err := context.Cause(m.ctx); err != nil {
@@ -237,7 +247,7 @@ func (m *mcpWire) receive(pending *MCPExchange, drain bool) (map[string]any, err
 			}
 			break
 		}
-		more = frame.more
+		more, m.partial = frame.more, frame.partial
 		msg, err := decodeFrame(frame.data)
 		if err != nil {
 			return nil, err
@@ -333,7 +343,7 @@ func (x *MCPExchange) acceptReply(msg map[string]any, line []byte) (map[string]a
 }
 
 func (m *mcpWire) exchange(method string, params map[string]any) (map[string]any, error) {
-	if _, err := m.receive(nil, false); err != nil {
+	if _, err := m.receive(nil, mcpReady); err != nil {
 		return nil, err
 	}
 	tool, _ := params["name"].(string)
@@ -348,7 +358,7 @@ func (m *mcpWire) exchange(method string, params map[string]any) (map[string]any
 	if err != nil {
 		return nil, err
 	}
-	result, err := m.receive(x, false)
+	result, err := m.receive(x, mcpReady)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", method, err)
 	}

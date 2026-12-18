@@ -146,14 +146,14 @@ func (s *mcpCase) connection(ctx context.Context, target, staged executable) (bo
 	go func() {
 		runErr := s.drive(&wire)
 		if runErr == nil {
-			_, runErr = wire.receive(nil, false)
+			_, runErr = wire.receive(nil, mcpBeforeClose)
 		}
 		if runErr != nil {
 			cancel(runErr)
 		}
 		runErr = errors.Join(runErr, streams.parent[0].Close())
 		if runErr == nil {
-			_, runErr = wire.receive(nil, true)
+			_, runErr = wire.receive(nil, mcpDrain)
 		}
 		if runErr != nil {
 			cancel(runErr)

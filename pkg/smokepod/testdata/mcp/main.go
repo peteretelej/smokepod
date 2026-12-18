@@ -193,10 +193,16 @@ func main() {
 			case "emptylog":
 				fmt.Println(`{"jsonrpc":"2.0","method":"notifications/message","params":{}}`)
 				reply(`{"content":[]}`)
-			case "last-ping":
-				fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}
-{"jsonrpc":"2.0","method":"ping","id":42}
-`, req.ID)
+			case "last-ping", "split-ping":
+				frames := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}
+{"jsonrpc":"2.0","method":"ping","id":42`, req.ID)
+				if mode == "split-ping" {
+					fmt.Print(frames)
+					time.Sleep(100 * time.Millisecond)
+					fmt.Println("}")
+				} else {
+					fmt.Println(frames + "}")
+				}
 				checkPong("42")
 			case "split":
 				if len(req.Params.Arguments) == 2 {
@@ -206,9 +212,12 @@ func main() {
 					fmt.Println(`"notifications/tools/list_changed"}`)
 					reply(`{"content":[]}`)
 				}
-			case "reply-partial":
+			case "reply-partial", "reply-stall":
 				fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}
 {"jsonrpc":`, req.ID)
+				if mode == "reply-stall" {
+					time.Sleep(time.Minute)
+				}
 				return
 			case "reply-overflow":
 				fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}

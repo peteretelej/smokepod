@@ -142,7 +142,7 @@ func TestMCPPreflight(t *testing.T) {
 
 func TestMCPProtocol(t *testing.T) {
 	exe := mcpTarget(t)
-	for _, mode := range strings.Fields("init version capability missing-tool duplicate-tool cycle pages string-id wrong-id stale double duplicate both badreq baderror badnotify emptylog malformed invalid-utf8 partial reply-partial empty nonbool badcontent badmeta badannotations badpriority oversized chatter stderr-overflow badexit restart hardlink huge-capture drop block hangexit") {
+	for _, mode := range strings.Fields("init version capability missing-tool duplicate-tool cycle pages string-id wrong-id stale double duplicate both badreq baderror badnotify emptylog malformed invalid-utf8 partial reply-partial reply-stall empty nonbool badcontent badmeta badannotations badpriority oversized chatter stderr-overflow badexit restart hardlink huge-capture drop block hangexit") {
 		t.Run(mode, func(t *testing.T) {
 			steps := echoStep
 			switch mode {
@@ -158,7 +158,7 @@ func TestMCPProtocol(t *testing.T) {
 				steps += "," + echoStep
 			}
 			ctx := t.Context()
-			if mode == "block" || mode == "hangexit" {
+			if mode == "block" || mode == "hangexit" || mode == "reply-stall" {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
 				defer cancel()
@@ -183,9 +183,13 @@ func TestMCPProtocol(t *testing.T) {
 			if (mode == "restart" || mode == "badexit") && !strings.Contains(err.Error(), "step 2") {
 				t.Fatal(err)
 			}
-			if mode == "reply-partial" {
+			if mode == "reply-partial" || mode == "reply-stall" {
+				want := "incomplete MCP frame"
+				if mode == "reply-stall" {
+					want = context.DeadlineExceeded.Error()
+				}
 				l := p.MCP.Launches[0]
-				if !strings.Contains(err.Error(), "incomplete MCP frame") || len(l.Exchanges) != 4 || l.Notifications != 0 {
+				if !strings.Contains(err.Error(), want) || len(l.Exchanges) != 4 || l.Notifications != 0 {
 					t.Fatalf("trailing frame: %v %+v", err, l)
 				}
 				checkEchoReply(t, l.Exchanges[3])
@@ -275,27 +279,32 @@ func TestMCPMessageFields(t *testing.T) {
 
 func TestMCPInterleaved(t *testing.T) {
 	exe := mcpTarget(t)
-	for _, mode := range []string{"last-ping", "large-ping", "pressure", "split"} {
-		t.Run(mode, func(t *testing.T) {
-			steps := echoStep
-			switch mode {
-			case "last-ping":
-				steps += `,{"restart":true},` + echoStep
-			case "split":
-				steps += `,{"call":"echo","arguments":{"next":true},"expect":{}}`
-			case "pressure":
-				steps += `,{"call":"echo","arguments":{"large":"` + strings.Repeat("a", 512<<10) + `"},"expect":{}}`
-			}
-			r, err := Check(t.Context(), CheckOptions{Suite: mcpFixture(t, mode, steps), Target: exe})
+	const restart = echoStep + `,{"restart":true},` + echoStep
+	const next = echoStep + `,{"call":"echo","arguments":{"next":true},"expect":{}}`
+	pressure := echoStep + `,{"call":"echo","arguments":{"large":"` + strings.Repeat("a", 512<<10) + `"},"expect":{}}`
+	for _, tc := range []struct {
+		name, mode, steps                         string
+		launches, exchanges, pings, notifications int
+	}{
+		{"last-ping", "last-ping", restart, 2, 4, 1, 0},
+		{"split-ping", "split-ping", echoStep, 1, 4, 1, 0},
+		{"split-ping-restart", "split-ping", restart, 2, 4, 1, 0},
+		{"large-ping", "large-ping", echoStep, 1, 4, 2, 0},
+		{"pressure", "pressure", pressure, 1, 5, 0, 1},
+		{"split", "split", next, 1, 5, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := Check(t.Context(), CheckOptions{Suite: mcpFixture(t, tc.mode, tc.steps), Target: exe})
 			if err != nil || !r.Passed() {
 				t.Fatal(err, r)
 			}
-			for _, l := range r.Results[0].MCP.Launches {
-				if mode == "split" && (l.Notifications != 1 || len(l.Exchanges) != 5 || *l.Exit != 0) {
+			launches := r.Results[0].MCP.Launches
+			if len(launches) != tc.launches {
+				t.Fatalf("got %d launches, want %d", len(launches), tc.launches)
+			}
+			for _, l := range launches {
+				if len(l.Exchanges) != tc.exchanges || l.Pings != tc.pings || l.Notifications != tc.notifications || *l.Exit != 0 {
 					t.Fatal(l)
-				}
-				if mode == "last-ping" && l.Pings != 1 || mode == "large-ping" && l.Pings != 2 || mode == "pressure" && l.Notifications != 1 {
-					t.Fatalf("pings %d, notifications %d", l.Pings, l.Notifications)
 				}
 			}
 		})
@@ -336,7 +345,7 @@ func TestMCPTrailingFault(t *testing.T) {
 			close(frames)
 			wire := mcpWire{ctx: ctx, out: frames, log: &MCPLaunch{}, remaining: &left}
 			x := MCPExchange{Method: "tools/call", ID: 1}
-			if _, err := wire.receive(&x, false); err == nil || !strings.Contains(err.Error(), want) || wire.log.Notifications != 0 || wire.log.Pings != 0 {
+			if _, err := wire.receive(&x, mcpReady); err == nil || !strings.Contains(err.Error(), want) || wire.log.Notifications != 0 || wire.log.Pings != 0 {
 				t.Fatalf("trailing fault: %v %+v", err, wire.log)
 			}
 			checkEchoReply(t, x)

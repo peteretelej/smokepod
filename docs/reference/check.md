@@ -178,10 +178,11 @@ Smokepod supports the [2025-11-25 lifecycle](https://modelcontextprotocol.io/spe
 and [stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
 It requires that revision and the tools capability, follows discovery
 cursors and reads interleaved messages even while writing a request.
-It answers pings with the original integer or string ID, including
-pings buffered with the last reply before restart or shutdown. One
-request is outstanding at a time. A partial notification can finish
-after the next request. An unfinished line at EOF is a run error.
+It answers pings with the original integer or string ID. Before restart
+or shutdown, it waits within the case deadline for a line that started
+in the same read as the last reply, so it can answer a split ping before
+closing stdin. One request is outstanding at a time. A partial notification
+can finish after the next request. An unfinished line at EOF is a run error.
 Annotation priorities must be between 0 and 1 inclusive. A resource
 link size must be integral. For example, `42.0` and `42e0` are valid sizes
 and remain distinct for literal matching.
