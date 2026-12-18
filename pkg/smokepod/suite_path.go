@@ -5,7 +5,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 )
 
 type suitePaths map[string]string
@@ -53,11 +55,24 @@ func portableComponent(name string) bool {
 	return !(len(base) == 4 && (base[:3] == "COM" || base[:3] == "LPT") && base[3] >= '0' && base[3] <= '9')
 }
 
+func absoluteSuitePath(path string) (string, error) {
+	if runtime.GOOS == "windows" || filepath.IsAbs(path) {
+		return filepath.Abs(path)
+	}
+	// On Unix, filepath.Abs can use a symlink in PWD and clean away
+	// the link when resolving "..", selecting a different parent.
+	wd, err := syscall.Getwd()
+	if err != nil {
+		return "", os.NewSyscallError("getwd", err)
+	}
+	return filepath.Join(wd, path), nil
+}
+
 func openSuite(path string) (*os.Root, string, error) {
 	if path == "" {
 		return nil, "", fmt.Errorf("provide a file or directory")
 	}
-	// Abs would erase a link or missing directory before Lstat sees it.
+	// Cleaning would erase a link or missing directory before Lstat sees it.
 	raw := strings.TrimPrefix(path, filepath.VolumeName(path))
 	named := false
 	for part := range strings.SplitSeq(filepath.ToSlash(raw), "/") {
@@ -71,7 +86,7 @@ func openSuite(path string) (*os.Root, string, error) {
 			named = true
 		}
 	}
-	abs, err := filepath.Abs(path)
+	abs, err := absoluteSuitePath(path)
 	if err != nil {
 		return nil, "", err
 	}

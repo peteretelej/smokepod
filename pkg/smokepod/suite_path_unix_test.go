@@ -10,6 +10,32 @@ import (
 	"time"
 )
 
+func TestSuitePhysicalParent(t *testing.T) {
+	dir := suiteTemp(t)
+	suiteWrite(t, dir, "real/suite.json", `{"version":1,"cases":[{"id":"real","args":[]}]}`)
+	suiteWrite(t, dir, "logical/suite.json", `{"version":1,"cases":[{"id":"logical","args":[]}]}`)
+	child := filepath.Join(dir, "real", "child")
+	link := filepath.Join(dir, "logical", "link")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(child, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(child)
+	t.Setenv("PWD", link)
+
+	for _, path := range []string{"../suite.json", "./.."} {
+		got, err := ResolveSuite(path, "linux", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Cases) != 1 || got.Cases[0].ID != "real" {
+			t.Errorf("resolved %q to %v, want the physical parent", path, got.Cases)
+		}
+	}
+}
+
 func TestSuiteFIFO(t *testing.T) {
 	dir := suiteTemp(t)
 	if err := syscall.Mkfifo(filepath.Join(dir, "pipe"), 0600); err != nil {
