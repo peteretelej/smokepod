@@ -52,7 +52,7 @@ func Draft(ctx context.Context, opts DraftOptions) (Report, error) {
 	if err != nil {
 		return report, err
 	}
-	if err = saveDraft(ctx, parent, name, suite.Cases[0], captured); err != nil {
+	if err = saveDraft(ctx, parent, name, suite, captured); err != nil {
 		report.issue("draft", err, nil, nil)
 	}
 	return report, err
@@ -199,12 +199,12 @@ func (v suiteValue) MarshalJSON() ([]byte, error) {
 	}
 }
 
-func draftDocument(c resolvedCase, got capture) ([]byte, map[string][]byte, error) {
+func draftDocument(suite *resolvedSuite, got capture) ([]byte, map[string][]byte, error) {
 	if got.exit == nil || *got.exit < 0 || *got.exit > 255 {
 		return nil, nil, fmt.Errorf("native exit cannot be represented in a suite")
 	}
 	refs := make(map[string][]byte)
-	doc, err := encodeDraft(c, got, false, func(data []byte) suiteValue {
+	doc, err := encodeDraft(suite.Cases[0], got, false, func(data []byte) suiteValue {
 		if len(data) <= 1024 && utf8.Valid(data) && !bytes.ContainsRune(data, 0) {
 			return suiteValue{text: string(data)}
 		}
@@ -220,7 +220,7 @@ func draftDocument(c resolvedCase, got capture) ([]byte, map[string][]byte, erro
 			return doc, refs, nil
 		}
 	}
-	return compactDraft(c, got)
+	return compactDraft(suite, got)
 }
 
 func encodeDraft(c resolvedCase, got capture, compact bool, value func([]byte) suiteValue) ([]byte, error) {
@@ -258,7 +258,8 @@ func encodeDraft(c resolvedCase, got capture, compact bool, value func([]byte) s
 	return doc, err
 }
 
-func compactDraft(c resolvedCase, got capture) ([]byte, map[string][]byte, error) {
+func compactDraft(suite *resolvedSuite, got capture) ([]byte, map[string][]byte, error) {
+	c := suite.Cases[0]
 	type literal struct {
 		data  []byte
 		size  int // Quoted byte count, or zero for a required file.
@@ -318,11 +319,12 @@ func compactDraft(c resolvedCase, got capture) ([]byte, map[string][]byte, error
 		}
 		return b.size - a.size
 	})
-	refs := make(map[string][]byte)
+	const fileSize = len(`{"file":""}`)
+	var names []string
 	var next int64
 	for _, v := range order {
 		required := v.size == 0
-		if !required && size <= maxSuiteBytes {
+		if !required && (size <= maxSuiteBytes || tokensLeft < 3 || v.size <= fileSize+1) {
 			break
 		}
 		for {
@@ -332,23 +334,50 @@ func compactDraft(c resolvedCase, got capture) ([]byte, map[string][]byte, error
 				break
 			}
 		}
-		saving := v.size - len(`{"file":""}`) - len(v.name)
-		if !required && saving <= 0 {
-			break
-		}
-		refs[v.name] = v.data
-		for v.files < v.uses && (required || size > maxSuiteBytes) {
+		names = append(names, v.name)
+		saving := v.size - fileSize - len(v.name)
+		for v.files < v.uses && (required || size > maxSuiteBytes && tokensLeft >= 3) {
 			size -= saving
 			tokensLeft -= 3
 			v.files++
 		}
 	}
+	if size > maxSuiteBytes && tokensLeft >= 0 {
+		// Base 36 already supplies enough three-byte names for the token
+		// budget. Shorter source names can save a byte on every use.
+		for name := range suite.Inventory.References {
+			if len(name) <= 2 {
+				names = append(names, strings.ToLower(name))
+			}
+		}
+		slices.SortFunc(names, func(a, b string) int {
+			if len(a) != len(b) {
+				return len(a) - len(b)
+			}
+			return strings.Compare(a, b)
+		})
+		names = slices.Compact(names)
+		slices.SortStableFunc(order, func(a, b *literal) int { return b.files - a.files })
+		for i, v := range order {
+			if v.files == 0 {
+				break
+			}
+			size += v.files * (len(names[i]) - len(v.name))
+			v.name = names[i]
+			if extra := fileSize + len(v.name) - v.size; v.size != 0 && extra >= 0 {
+				size -= v.files * extra
+				v.files = 0
+			}
+		}
+	}
 	if size > maxSuiteBytes || tokensLeft < 0 {
 		return nil, nil, fmt.Errorf("draft exceeds suite byte or token limit")
 	}
+	refs := make(map[string][]byte)
 	doc, err = encodeDraft(c, got, true, func(data []byte) suiteValue {
 		if v := values[string(data)]; v != nil && v.files > 0 {
 			v.files--
+			refs[v.name] = v.data
 			return suiteValue{file: v.name}
 		}
 		return suiteValue{text: string(data)}
@@ -356,8 +385,8 @@ func compactDraft(c resolvedCase, got capture) ([]byte, map[string][]byte, error
 	return doc, refs, err
 }
 
-func saveDraft(ctx context.Context, parent *os.Root, name string, c resolvedCase, got capture) (err error) {
-	doc, refs, err := draftDocument(c, got)
+func saveDraft(ctx context.Context, parent *os.Root, name string, suite *resolvedSuite, got capture) (err error) {
+	doc, refs, err := draftDocument(suite, got)
 	if err != nil {
 		return err
 	}
@@ -386,7 +415,7 @@ func saveDraft(ctx context.Context, parent *os.Root, name string, c resolvedCase
 		return err
 	}
 	defer func() { _ = dir.Close() }()
-	resolved, err := resolveSuite(filepath.Join(dir.Name(), stage), runtime.GOOS, c.ID)
+	resolved, err := resolveSuite(filepath.Join(dir.Name(), stage), runtime.GOOS, suite.Cases[0].ID)
 	if err != nil {
 		return fmt.Errorf("validate draft: %w", err)
 	}

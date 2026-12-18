@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -134,7 +135,7 @@ func TestDraftEncodingLimits(t *testing.T) {
 	}
 }
 
-func roundTripDraft(t *testing.T, source string, got capture) *resolvedSuite {
+func roundTripDraft(t *testing.T, source string, got capture) (*resolvedSuite, string) {
 	t.Helper()
 	before, err := resolveSuite(source, runtime.GOOS, "case")
 	if err != nil {
@@ -146,7 +147,7 @@ func roundTripDraft(t *testing.T, source string, got capture) *resolvedSuite {
 		t.Fatal(err)
 	}
 	defer func() { _ = parent.Close() }()
-	if err := saveDraft(t.Context(), parent, name, before.Cases[0], got); err != nil {
+	if err := saveDraft(t.Context(), parent, name, before, got); err != nil {
 		t.Fatal(err)
 	}
 	after, err := resolveSuite(out, runtime.GOOS, "case")
@@ -162,14 +163,14 @@ func roundTripDraft(t *testing.T, source string, got capture) *resolvedSuite {
 	if unchanged, err := ResolveSuite(source, runtime.GOOS, "case"); err != nil || !reflect.DeepEqual(unchanged, before.Inventory) {
 		t.Fatal("source suite or referenced bytes changed")
 	}
-	return after
+	return after, out
 }
 
 func TestDraftCombinedLimits(t *testing.T) {
 	exit := 7
 	got := capture{exit: &exit, stdout: []byte{255, 0, '\r', '\n'}}
 	const prefix = `{"id":"case","args":["binary"],"input":{`
-	check := func(t *testing.T, body, shared string, wantRefs int) resolvedCase {
+	check := func(t *testing.T, body, shared string, wantRefs int) *resolvedSuite {
 		t.Helper()
 		source := checkSuite(t, prefix+body+`}`)
 		if shared != "" {
@@ -178,11 +179,11 @@ func TestDraftCombinedLimits(t *testing.T) {
 		if info, err := os.Stat(filepath.Join(source, "suite.json")); err != nil || info.Size() != maxSuiteBytes {
 			t.Fatal("test source must fill the document")
 		}
-		after := roundTripDraft(t, source, got)
+		after, _ := roundTripDraft(t, source, got)
 		if len(after.Inventory.References) != wantRefs {
 			t.Fatalf("got %d references, want %d", len(after.Inventory.References), wantRefs)
 		}
-		return after.Cases[0]
+		return after
 	}
 	members := func(values []string) string {
 		for i, value := range values {
@@ -232,6 +233,75 @@ func TestDraftCombinedLimits(t *testing.T) {
 			t.Fatal("accepted a draft exceeding the token limit")
 		}
 	})
+}
+
+func TestDraftReferenceNames(t *testing.T) {
+	target := checkTarget(t, "")
+	type file struct{ name, data string }
+	var text, binary, inputs []file
+	for i := range 36 {
+		name := strconv.FormatInt(int64(i), 36)
+		text = append(text, file{strconv.FormatInt(int64(i+1), 36), strings.Repeat("a", 1023) + fmt.Sprintf("%02d", i)})
+		binary = append(binary, file{name, string([]byte{0x80 + byte(i)})})
+		inputs = append(inputs, file{name, string([]byte{255, byte(i)})})
+	}
+	common := strings.Repeat("x", 1024)
+	for _, tc := range []struct {
+		name         string
+		single       []file
+		shared       file
+		trim         int
+		binaryOutput bool
+	}{
+		{"36 binary", binary[:35], binary[35], 57, false},
+		{"37 binary", binary, file{"_", "\xa4"}, 57, false},
+		{"37 text", text, file{"0", common}, 58, false},
+		{"one byte saving", text, file{"0", "abcdefghijk"}, 58, false},
+		{"new binary output", inputs[:35], file{"z", common}, 110, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := suiteTemp(t)
+			exit, args := 0, "[]"
+			got := capture{exit: &exit}
+			if tc.binaryOutput {
+				exit, args = 7, `["binary"]`
+				got.stdout = []byte{255, 0, '\r', '\n'}
+			}
+			dir := strings.Repeat(strings.Repeat("d", 250)+"/", 3)
+			leaf, trim := strings.Repeat("f", 251), tc.trim
+			var members []string
+			for i := range 1024 {
+				name := tc.shared.name
+				if i < len(tc.single) {
+					name = tc.single[i].name
+					suiteWrite(t, source, name, tc.single[i].data)
+				}
+				members = append(members, fmt.Sprintf(`"%s%s%04d":{"file":"%s"}`, dir, leaf[trim:], i, name))
+				trim = 0
+			}
+			suiteWrite(t, source, tc.shared.name, tc.shared.data)
+			doc := `{"version":1,"cases":[{"id":"case","args":` + args + `,"input":{` + strings.Join(members, ",") + `}}]}`
+			wantSize := maxSuiteBytes
+			if tc.binaryOutput {
+				wantSize -= 45
+			}
+			if len(doc) != wantSize {
+				t.Fatalf("source has %d bytes, want %d", len(doc), wantSize)
+			}
+			suiteWrite(t, source, "suite.json", doc)
+			after, out := roundTripDraft(t, source, got)
+			want := len(tc.single) + 1
+			if tc.binaryOutput {
+				want++
+				if !checked(t, target, out).Passed() {
+					t.Fatal("new binary output did not replay")
+				}
+			}
+			if n := len(after.Inventory.References); n != want {
+				t.Fatalf("got %d references, want %d", n, want)
+			}
+		})
+	}
 }
 
 func TestDraftLargerStream(t *testing.T) {
@@ -346,7 +416,7 @@ func TestDraftPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	exit := 0
-	if err = saveDraft(t.Context(), parent, name, s.Cases[0], capture{exit: &exit}); err == nil {
+	if err = saveDraft(t.Context(), parent, name, s, capture{exit: &exit}); err == nil {
 		t.Fatal("overwrote empty directory")
 	}
 	after, err := os.Stat(out)
