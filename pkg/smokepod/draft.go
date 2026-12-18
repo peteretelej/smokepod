@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -198,94 +199,160 @@ func (v suiteValue) MarshalJSON() ([]byte, error) {
 	}
 }
 
-type draftFormat int
-
-const (
-	formattedDraft draftFormat = iota
-	compactDraft
-	externalDraft
-)
-
 func draftDocument(c resolvedCase, got capture) ([]byte, map[string][]byte, error) {
 	if got.exit == nil || *got.exit < 0 || *got.exit > 255 {
 		return nil, nil, fmt.Errorf("native exit cannot be represented in a suite")
 	}
-	// Moving inline data to files costs extra JSON tokens. Keep the
-	// original mix in compact form before trying to free more space.
-	for _, format := range []draftFormat{formattedDraft, compactDraft} {
-		doc, refs, err := encodeDraft(c, got, format)
-		if err != nil {
-			return nil, nil, err
+	refs := make(map[string][]byte)
+	doc, err := encodeDraft(c, got, false, func(data []byte) suiteValue {
+		if len(data) <= 1024 && utf8.Valid(data) && !bytes.ContainsRune(data, 0) {
+			return suiteValue{text: string(data)}
 		}
-		if len(doc) > maxSuiteBytes {
-			continue
-		}
+		name := "bytes/" + digest(data) + ".bin"
+		refs[name] = data
+		return suiteValue{file: name}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(doc) <= maxSuiteBytes {
 		if _, err := decodeSuite(doc); err == nil {
 			return doc, refs, nil
 		}
 	}
-	return encodeDraft(c, got, externalDraft)
+	return compactDraft(c, got)
 }
 
-func encodeDraft(c resolvedCase, got capture, format draftFormat) ([]byte, map[string][]byte, error) {
-	compact := format != formattedDraft
-	refs := make(map[string][]byte)
-	names := make(map[string]string)
-	value := func(source suiteValue, data []byte) suiteValue {
-		if source.absent || format == compactDraft && source.file == "" && source.text == string(data) {
-			return source
-		}
-		// Keep shorter validated paths disjoint from generated four-digit
-		// names. Repeated one-byte references can fill the entire document.
-		if compact && source.file != "" && len(source.file) < 4 {
-			refs[source.file] = data
-			return source
-		}
-		if len(data) <= 1024 && utf8.Valid(data) && !bytes.ContainsRune(data, 0) {
-			v := suiteValue{text: string(data)}
-			if !compact {
-				return v
-			}
-			if b, err := v.MarshalJSON(); err == nil && len(b) <= len(`{"file":"0000"}`) {
-				return v
-			}
-		}
-		hash := digest(data)
-		name, ok := names[hash]
-		if !ok {
-			name = "bytes/" + hash + ".bin"
-			if compact {
-				name = fmt.Sprintf("%04x", len(names))
-			}
-			names[hash] = name
-			refs[name] = data
-		}
-		return suiteValue{file: name}
+func encodeDraft(c resolvedCase, got capture, compact bool, value func([]byte) suiteValue) ([]byte, error) {
+	entry := suiteCase{ID: c.ID, Platforms: c.Platforms, Args: c.Args, Stdin: value(c.Stdin)}
+	if c.Variant != "" {
+		entry.Variant = &c.Variant
 	}
-	entry := c.source
-	entry.Stdin = value(entry.Stdin, c.Stdin)
-	entry.Input = maps.Clone(entry.Input)
-	for _, path := range slices.Sorted(maps.Keys(entry.Input)) {
-		entry.Input[path] = value(entry.Input[path], c.Input[path])
+	if len(c.Input) > 0 {
+		entry.Input = make(map[string]suiteValue, len(c.Input))
+		for _, path := range slices.Sorted(maps.Keys(c.Input)) {
+			entry.Input[path] = value(c.Input[path])
+		}
 	}
 	entry.Expect.Exit = *got.exit
-	// A changed stream must not overwrite a reference shared with input.
-	if !bytes.Equal(c.Stdout, got.stdout) {
-		entry.Expect.Stdout = suiteValue{}
-	}
-	if !bytes.Equal(c.Stderr, got.stderr) {
-		entry.Expect.Stderr = suiteValue{}
-	}
-	entry.Expect.Stdout = value(entry.Expect.Stdout, got.stdout)
-	entry.Expect.Stderr = value(entry.Expect.Stderr, got.stderr)
-	entry.Expect.Files = maps.Clone(entry.Expect.Files)
-	for _, path := range slices.Sorted(maps.Keys(entry.Expect.Files)) {
-		entry.Expect.Files[path] = value(entry.Expect.Files[path], c.Expected[path])
+	entry.Expect.Stdout = value(got.stdout)
+	entry.Expect.Stderr = value(got.stderr)
+	for _, path := range slices.Sorted(maps.Keys(c.Files)) {
+		rule := c.Files[path]
+		if rule.Implicit {
+			continue
+		}
+		if entry.Expect.Files == nil {
+			entry.Expect.Files = make(map[string]suiteValue)
+		}
+		if rule.Absent {
+			entry.Expect.Files[path] = suiteValue{absent: true}
+		} else {
+			entry.Expect.Files[path] = value(c.Expected[path])
+		}
 	}
 	doc, err := json.Marshal(suiteDocument{Version: 1, Cases: []suiteCase{entry}}, json.Deterministic(true), json.OmitZeroStructFields(compact), jsontext.WithIndent("  "), jsontext.Multiline(!compact))
 	if !compact {
 		doc = append(doc, '\n')
 	}
+	return doc, err
+}
+
+func compactDraft(c resolvedCase, got capture) ([]byte, map[string][]byte, error) {
+	type literal struct {
+		data  []byte
+		size  int // Quoted byte count, or zero for a required file.
+		uses  int
+		files int
+		name  string
+	}
+	// Measure the surrounding JSON once without expanding repeated files.
+	// A nonempty scalar keeps optional fields present under omitzero.
+	values := make(map[string]*literal)
+	var order []*literal
+	doc, err := encodeDraft(c, got, true, func(data []byte) suiteValue {
+		if len(data) == 0 {
+			return suiteValue{}
+		}
+		v := values[string(data)]
+		if v == nil {
+			v = &literal{data: data}
+			if len(data) <= maxSuiteBytes {
+				if q, err := jsontext.AppendQuote(nil, data); err == nil {
+					v.size = len(q)
+				}
+			}
+			values[string(data)] = v
+			order = append(order, v)
+		}
+		v.uses++
+		return suiteValue{text: "x"}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	tokensLeft := maxSuiteTokens
+	dec := jsontext.NewDecoder(bytes.NewReader(doc))
+	for {
+		_, err := dec.ReadToken()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		tokensLeft--
+	}
+	size := len(doc)
+	for _, v := range order {
+		size += v.uses * (v.size - len(`"x"`))
+	}
+	// Values without a literal need a file. Every other replacement costs
+	// three more tokens, so move the largest literals first and stop at fit.
+	slices.SortStableFunc(order, func(a, b *literal) int {
+		if a.size == b.size {
+			return b.uses - a.uses
+		}
+		if a.size == 0 || b.size == 0 {
+			return a.size - b.size
+		}
+		return b.size - a.size
+	})
+	refs := make(map[string][]byte)
+	var next int64
+	for _, v := range order {
+		required := v.size == 0
+		if !required && size <= maxSuiteBytes {
+			break
+		}
+		for {
+			v.name = strconv.FormatInt(next, 36)
+			next++
+			if portableComponent(v.name) {
+				break
+			}
+		}
+		saving := v.size - len(`{"file":""}`) - len(v.name)
+		if !required && saving <= 0 {
+			break
+		}
+		refs[v.name] = v.data
+		for v.files < v.uses && (required || size > maxSuiteBytes) {
+			size -= saving
+			tokensLeft -= 3
+			v.files++
+		}
+	}
+	if size > maxSuiteBytes || tokensLeft < 0 {
+		return nil, nil, fmt.Errorf("draft exceeds suite byte or token limit")
+	}
+	doc, err = encodeDraft(c, got, true, func(data []byte) suiteValue {
+		if v := values[string(data)]; v != nil && v.files > 0 {
+			v.files--
+			return suiteValue{file: v.name}
+		}
+		return suiteValue{text: string(data)}
+	})
 	return doc, refs, err
 }
 

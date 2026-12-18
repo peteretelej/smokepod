@@ -104,7 +104,7 @@ type resolvedSuite struct {
 
 type resolvedCase struct {
 	SelectedCase
-	source         suiteCase
+	Platforms      []string
 	Args           []string
 	Stdin          []byte
 	Input          map[string][]byte
@@ -300,7 +300,7 @@ func (c suiteCase) validate() error {
 func (src *suiteSource) resolveCase(c suiteCase, platform string, selected bool) (resolvedCase, error) {
 	var r resolvedCase
 	r.ID, r.Platform, r.Args, r.Exit = c.ID, platform, c.Args, c.Expect.Exit
-	r.source = c
+	r.Platforms = c.Platforms
 	if c.Variant != nil {
 		r.Variant = *c.Variant
 	}

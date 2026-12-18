@@ -266,9 +266,11 @@ stops before the target runs. Canceling this scan is a run error (exit 3).
 
 Each invocation creates a single editable `suite.json` and any necessary
 byte files. If the formatted document exceeds the byte or token limit,
-Smokepod tries compact JSON with the original inline values and short
-file references. It can omit defaults and move more bytes into shared
-files to make room for changed output. Both suite limits still apply.
+Smokepod tries compact JSON with defaults omitted. It uses short file
+names for binary data that cannot be written as JSON strings. When
+more space is needed, it moves the largest encoded strings to files
+first. Equal bytes can share a file. Each reference costs three extra
+JSON tokens, so both suite limits still apply.
 Smokepod validates the complete proposal and refuses to overwrite an
 existing destination. An exit outside 0 through 255 cannot be recorded.
 

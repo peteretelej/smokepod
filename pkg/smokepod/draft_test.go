@@ -128,32 +128,110 @@ func TestDraftEncodingLimits(t *testing.T) {
 			}
 			source := checkSuite(t, `{"id":"case","args":[],"stdin":"","input":{`+input+`},"expect":{"exit":0,"stdout":{"file":"x"},"stderr":"","files":{`+files+`}}}`)
 			suiteWrite(t, source, "x", strings.Repeat("x", 1024))
-			before, err := resolveSuite(source, runtime.GOOS, "case")
-			if err != nil {
-				t.Fatal(err)
-			}
-			out := filepath.Join(suiteTemp(t), "copy")
-			parent, name, err := draftParent(t.Context(), out, source)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = parent.Close() }()
 			exit := 0
-			got := capture{exit: &exit, stdout: []byte{0, 255}}
-			if err := saveDraft(t.Context(), parent, name, before.Cases[0], got); err != nil {
-				t.Fatal(err)
-			}
-			after, err := resolveSuite(out, runtime.GOOS, "case")
-			if err != nil {
-				t.Fatal(err)
-			}
-			a, b := before.Cases[0], after.Cases[0]
-			if !reflect.DeepEqual(a.Input, b.Input) || !reflect.DeepEqual(a.Files, b.Files) ||
-				!reflect.DeepEqual(a.Expected, b.Expected) || !bytes.Equal(b.Stdout, got.stdout) {
-				t.Fatal("did not preserve inputs, file requirements and the new output")
-			}
+			roundTripDraft(t, source, capture{exit: &exit, stdout: []byte{0, 255}})
 		})
 	}
+}
+
+func roundTripDraft(t *testing.T, source string, got capture) *resolvedSuite {
+	t.Helper()
+	before, err := resolveSuite(source, runtime.GOOS, "case")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(suiteTemp(t), "copy")
+	parent, name, err := draftParent(t.Context(), out, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = parent.Close() }()
+	if err := saveDraft(t.Context(), parent, name, before.Cases[0], got); err != nil {
+		t.Fatal(err)
+	}
+	after, err := resolveSuite(out, runtime.GOOS, "case")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := before.Cases[0], after.Cases[0]
+	if !reflect.DeepEqual(a.Input, b.Input) || !reflect.DeepEqual(a.Files, b.Files) ||
+		!reflect.DeepEqual(a.Expected, b.Expected) || !bytes.Equal(a.Stdin, b.Stdin) ||
+		!bytes.Equal(b.Stdout, got.stdout) || !bytes.Equal(b.Stderr, got.stderr) || b.Exit != *got.exit {
+		t.Fatal("did not preserve inputs, file requirements and the new output")
+	}
+	if unchanged, err := ResolveSuite(source, runtime.GOOS, "case"); err != nil || !reflect.DeepEqual(unchanged, before.Inventory) {
+		t.Fatal("source suite or referenced bytes changed")
+	}
+	return after
+}
+
+func TestDraftCombinedLimits(t *testing.T) {
+	exit := 7
+	got := capture{exit: &exit, stdout: []byte{255, 0, '\r', '\n'}}
+	const prefix = `{"id":"case","args":["binary"],"input":{`
+	check := func(t *testing.T, body, shared string, wantRefs int) resolvedCase {
+		t.Helper()
+		source := checkSuite(t, prefix+body+`}`)
+		if shared != "" {
+			suiteWrite(t, source, "x", shared)
+		}
+		if info, err := os.Stat(filepath.Join(source, "suite.json")); err != nil || info.Size() != maxSuiteBytes {
+			t.Fatal("test source must fill the document")
+		}
+		after := roundTripDraft(t, source, got)
+		if len(after.Inventory.References) != wantRefs {
+			t.Fatalf("got %d references, want %d", len(after.Inventory.References), wantRefs)
+		}
+		return after.Cases[0]
+	}
+	members := func(values []string) string {
+		for i, value := range values {
+			values[i] = fmt.Sprintf(`"f%04d":"%s"`, i, value)
+		}
+		return strings.Join(values, ",")
+	}
+	t.Run("large input", func(t *testing.T) {
+		files := members(slices.Repeat([]string{strings.Repeat("x", 64)}, 6600))
+		check(t, files+`,"data":"`+strings.Repeat("a", 58480)+`"},"expect":{"files":{`+files+`}}`, "", 2)
+	})
+	t.Run("mixed literals", func(t *testing.T) {
+		values := slices.Repeat([]string{strings.Repeat("a", 1023)}, 356)
+		values = append(values, strings.Repeat("a", 55))
+		files := members(append(values, slices.Repeat([]string{strings.Repeat("a", 14)}, 6243)...))
+		check(t, files+`},"expect":{"files":{`+files+`}}`, "", 2)
+	})
+	sharedInputs := func(trim int) string {
+		dir := strings.Repeat(strings.Repeat("d", 250)+"/", 3)
+		leaf := strings.Repeat("f", 251)
+		var paths []string
+		for i := range 1024 {
+			paths = append(paths, fmt.Sprintf(`"%s%s%04d":{"file":"x"}`, dir, leaf[trim:], i))
+			trim = 0
+		}
+		return strings.Join(paths, ",") + `}`
+	}
+	t.Run("changed shared stream", func(t *testing.T) {
+		check(t, sharedInputs(107)+`,"expect":{"exit":7,"stdout":{"file":"x"}}`, strings.Repeat("x", 1024), 2)
+	})
+	t.Run("short shared input", func(t *testing.T) {
+		check(t, sharedInputs(65), "abcdefgh", 1)
+	})
+	t.Run("one optional reference", func(t *testing.T) {
+		// The new stream leaves room for one more reference only if the
+		// single NUL is inlined. Moving the small literal first cannot fit.
+		var files []string
+		for i := range 13099 {
+			files = append(files, fmt.Sprintf(`"f%d":{"absent":true}`, i))
+		}
+		tail := `","small":"01234567890123456789","tiny":{"file":"x"}},"expect":{"files":{` + strings.Join(files, ",") + `}}`
+		fill := maxSuiteBytes - len(`{"version":1,"cases":[`+prefix+`"data":"`+tail+`}]}`)
+		draft := check(t, `"data":"`+strings.Repeat("a", fill)+tail, "\x00", 2)
+		overflow := got
+		overflow.stderr = []byte{254}
+		if _, _, err := draftDocument(draft, overflow); err == nil {
+			t.Fatal("accepted a draft exceeding the token limit")
+		}
+	})
 }
 
 func TestDraftLargerStream(t *testing.T) {
