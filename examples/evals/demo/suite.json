@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "cases": [
+    {"id": "greet", "args": ["greet", "world"], "expect": {"stdout": "hello, world\n"}},
+    {"id": "version", "args": ["version"], "expect": {"stdout": "app 1.0\n"}},
+    {
+      "id": "usage",
+      "args": ["nope"],
+      "expect": {"exit": 1, "stdout": "usage: app.sh greet|version [name]\n"}
+    }
+  ]
+}

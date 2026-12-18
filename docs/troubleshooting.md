@@ -2,6 +2,21 @@
 
 Common issues and solutions when using smokepod.
 
+## Native checks
+
+- An unknown `--suite` flag can mean the CLI predates `check`. Inspect
+  `smokepod --version` and `smokepod check --help`. Match the Action
+  revision and CLI pins using [migration and rollback](migration.md).
+- Exit 2 means invalid configuration. Use a directory containing
+  `suite.json` or a JSON file and give the target a directory component.
+  Supply `.exe` on Windows. Check that the requested ID is enabled on
+  this platform.
+- Exit 1 means a mismatch. Rerun the named case with `--case`, then
+  inspect exact newlines, exit code and unchanged input files. Exit 3
+  means execution or reporting failed. Preserve completed results and
+  inspect [run errors](reference/check.md#results) before retrying.
+  A failed MCP reply can follow a committed write.
+
 ## npm Wrapper Issues
 
 ### "postinstall" did not run

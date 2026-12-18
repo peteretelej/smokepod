@@ -42,6 +42,14 @@ go test -race ./...
 go test -v ./...
 ```
 
+For changes to the eval adapters, run these tests from the repository
+root with Go and Python 3.10 or newer. The tests build the CLI and
+disposable native commands. They require no evaluation framework.
+
+```bash
+python -m unittest discover -s examples/evals -p 'test_*.py' -v
+```
+
 ### Linting
 
 ```bash
@@ -65,6 +73,9 @@ go build ./cmd/smokepod
 smokepod/
 ├── cmd/smokepod/           # CLI entrypoint (urfave/cli v3)
 ├── pkg/smokepod/           # Public library
+│   ├── check.go            # JSON suite checks (Check)
+│   ├── draft.go            # Literal command proposals (Draft)
+│   ├── reports.go          # Platform evidence (ValidateReports)
 │   ├── record.go           # Record flow (Record)
 │   ├── verify.go           # Verify flow (Verify)
 │   ├── update.go           # Update planning/application (PlanUpdate, Apply)
@@ -82,7 +93,8 @@ smokepod/
 ```
 
 CLI commands stay thin: behavioral flows live as package entry points in
-`pkg/smokepod` (`Record`, `Verify`, `PlanUpdate`/`Apply`, `Init`),
+`pkg/smokepod` (`Check`, `Draft`, `ValidateReports`, `Record`, `Verify`,
+`PlanUpdate`/`Apply`, `Init`),
 and command wiring uses urfave/cli v3 (`cli.Command`, `cmd.Run(ctx, os.Args)`).
 Code conventions live in
 [docs/coding-conventions.md](docs/coding-conventions.md). A change that

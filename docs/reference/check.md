@@ -514,5 +514,6 @@ changes into your suite. Checks never discover or approve drafts.
 The loader never converts or updates `.test` files, YAML configurations,
 fixtures or manifests. Keep the previous CLI and Action pinned to the
 versions used to record those files, or port the cases by hand in a
-separate directory. See the [transcript reference](test-format.md) for
+separate directory. See [migration and rollback](../migration.md) for prior
+pins and the [transcript reference](test-format.md) for
 the existing format.

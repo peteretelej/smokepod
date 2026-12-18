@@ -1,6 +1,7 @@
 # Test File Format
 
-Smokepod uses `.test` files to define CLI test cases with expected output.
+Use `.test` files for command transcripts. For literal arguments and file
+checks, see [JSON suites](check.md) and [migration and rollback](../migration.md).
 
 ## Overview
 
@@ -386,7 +387,7 @@ This ensures that fixture data stays in sync with your test definitions.
 `record` writes a `manifest.json` into the fixtures directory recording SHA-256 hashes of every `.test` file and fixture. `verify` checks the manifest before comparing outputs:
 
 - **Missing manifest**: verify fails and asks you to run `record` once to adopt protection.
-- **Manifest drift**: if a fixture or `.test` file changed after recording, verify fails naming the changed files, so baselines cannot be silently edited or re-recorded.
+- **Manifest drift**: if a fixture or `.test` file changed after recording, verify fails naming the changed files, when its contents differ from the manifest. A replacement manifest can agree with altered fixtures, so review the entire baseline independently.
 
 Structural failures (stale or missing sections, command count mismatches) are reported with precedence over manifest drift, since they already pinpoint the fix.
 

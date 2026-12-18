@@ -1,36 +1,55 @@
-# Evals: grader adapters
+# Grade two builds against one suite
 
-Use smokepod as a reference-derived grader inside eval platforms. Both
-adapters shell out to `smokepod verify --json` and turn the result into their
-platform's score, surfacing per-section diffs as the failure reason. See
-[`docs/evals.md`](../../docs/)evals.md) for the JSON contract and the
-parity-not-correctness caveats.
+[The suite](demo/suite.json) checks a greeting, a version string and
+usage after an invalid command. The last case expects exit 1. Both
+scripts use `/bin/sh` and need LF line endings and executable permission.
+Use a trusted CLI from this revision. Run these commands from
+`examples/evals` with the CLI on PATH.
 
-- [`promptfoo/`](promptfoo/) - custom Python assertion (`smokepod_assert.py`)
-- [`inspect/`](inspect/) - custom Inspect scorer (`smokepod_scorer.py`)
-- [`demo/`](demo/) - a tiny app with a recorded baseline, a reference build
-  at parity, and a candidate that diverges
-
-Both adapters are single-file examples meant to be copied into your project;
-they only need Python 3 and the `smokepod` CLI on PATH (no new Go
-dependencies). To grade your own project: record a baseline once from the
-reference implementation (`smokepod record`), commit the `tests/` and
-`fixtures/` directories, then point the adapter's `smokepod_target` at any
-candidate build.
-
-## Run the demo
-
-Requires `smokepod` on PATH, plus `npx promptfoo` or `pip install inspect-ai`.
-
-```bash
-# promptfoo: one eval run, reference row passes, candidate row fails
-cd promptfoo && npx promptfoo eval
-
-# Inspect: same two samples, scored C and I
-cd inspect && inspect eval eval.py
+```sh
+smokepod check --suite demo/suite.json --target ./demo/app.sh
+smokepod check --suite demo/suite.json --target ./demo/app_candidate.sh
+smokepod check --suite demo/suite.json --target ./demo/app_candidate.sh --case version --json
+smokepod check --suite demo/suite.json --target ./demo/app_candidate.sh --case usage --json
 ```
 
-Expected results: the reference `demo/app.sh` is at parity with the
-recorded baseline; `demo/app_candidate.sh` fails with diffs on `version`
-(`app 1.0` vs `app 2.0`) and `usage` (renamed usage text). The failure
-reason in both tools lists those divergences.
+The first command exits 0. Each of the next three exits 1.
+The candidate prints `app 2.0` instead of `app 1.0` and replaces
+`greet|version` with `<command>` in the usage line. The greeting passes.
+
+## Native builds including Windows
+
+From the same directory with Go 1.27, build both versions without a shell
+interpreter. The filenames below work across platforms.
+
+```sh
+go build -o demo/app.exe ./demo/native
+go build -ldflags="-X main.version=2.0" -o demo/app_candidate.exe ./demo/native
+smokepod check --suite demo/suite.json --target ./demo/app.exe
+smokepod check --suite demo/suite.json --target ./demo/app_candidate.exe
+```
+
+The expected results are the same. For the evaluators, replace the two
+`.sh` target suffixes with `.exe` in [promptfoo.yaml](promptfoo/promptfoo.yaml)
+and [eval.py](inspect/eval.py) when using these builds.
+
+## Run the evaluators
+
+With Python 3.10 or newer and the chosen framework available, set
+`SMOKEPOD_CLI` to your trusted CLI's absolute path. In a POSIX shell
+with the CLI first on a trusted PATH, start from `examples/evals`.
+
+```sh
+export SMOKEPOD_CLI="$(command -v smokepod)"
+(cd promptfoo && promptfoo eval -c promptfoo.yaml)
+(cd inspect && inspect eval eval.py)
+```
+
+Each example uses two explicit targets and no model. Expect one passing
+row and one deliberate failure with both differences. The adapters
+share [smokepod_eval.py](smokepod_eval.py). Keep that layout when
+copying them. See [adapter settings and safety](../../docs/evals.md)
+before using your own artifacts.
+
+The older `demo/tests` and `demo/fixtures` remain available for the
+[legacy workflow](../../docs/migration.md).

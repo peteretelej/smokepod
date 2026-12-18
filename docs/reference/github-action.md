@@ -175,7 +175,10 @@ and [workflow command reference](https://docs.github.com/en/actions/reference/wo
 Existing `record`, `verify` and `run` calls retain their own installer
 and arguments. The examples below pin the prior v1.2.0 Action and CLI.
 Use them with trusted inputs and trusted code. They do not support the
-new JSON suite or the check mode pins.
+new JSON suite or the check mode pins. The old installer defaults to
+`latest` and uses checksums from the same release. For a separately
+verified CLI and `install: 'false'` on a controlled PATH, follow
+[migration and rollback](../migration.md#roll-back-to-v120).
 
 ### Basic usage
 

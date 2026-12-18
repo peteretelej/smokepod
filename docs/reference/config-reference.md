@@ -1,6 +1,7 @@
 # Configuration Reference
 
-Smokepod uses YAML configuration files to define test suites.
+Use YAML with `run` for containerized tests. For native executable checks,
+use a [JSON suite](check.md). See [migration and rollback](../migration.md).
 
 ## Top-Level Fields
 
