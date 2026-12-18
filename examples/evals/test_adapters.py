@@ -66,7 +66,7 @@ class Adapters(unittest.TestCase):
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory(prefix="eval test ")
         cls.addClassCleanup(temp.cleanup)
-        cls.directory = Path(temp.name)
+        cls.directory = Path(temp.name).resolve(strict=True)
 
         def build(name, pkg, *flags):
             path = cls.directory / (name + EXT)
