@@ -304,6 +304,75 @@ func TestDraftReferenceNames(t *testing.T) {
 	}
 }
 
+func TestDraftSourceLayout(t *testing.T) {
+	// After the binary inputs, only three references fit the token limit.
+	// The three longer literals save less than three uses of the short name z.
+	source := suiteTemp(t)
+	var inputs, files []string
+	for i := range 36 * 36 {
+		name := strconv.FormatInt(int64(i), 36)
+		if name == "z" {
+			continue
+		}
+		suiteWrite(t, source, name, string([]byte{255, byte(i >> 8), byte(i)}))
+		inputs = append(inputs, fmt.Sprintf(`"b%d":{"file":"%s"}`, i, name))
+	}
+	suiteWrite(t, source, "z", "xxxxxxxxxxx")
+	for i := range 3 {
+		inputs = append(inputs, fmt.Sprintf(`"x%d":{"file":"z"},"v%d":"abcdefghijk%d"`, i, i, i))
+	}
+	for i := range 11803 {
+		width := 62
+		if i < 5286 {
+			width++
+		}
+		files = append(files, fmt.Sprintf(`"%sf%d":{"absent":true}`, strings.Repeat("d", width), i))
+	}
+	doc := `{"version":1,"cases":[{"id":"case","args":[],"input":{` + strings.Join(inputs, ",") + `},"expect":{"files":{` + strings.Join(files, ",") + `}}}]}`
+	if len(doc) != maxSuiteBytes {
+		t.Fatalf("source has %d bytes, want %d", len(doc), maxSuiteBytes)
+	}
+	suiteWrite(t, source, "suite.json", doc)
+	exit := 0
+	after, _ := roundTripDraft(t, source, capture{exit: &exit})
+	if after.Inventory.References["z"] != digest([]byte("xxxxxxxxxxx")) {
+		t.Fatal("lost shared source reference")
+	}
+}
+
+func TestDraftSourceLayoutGuards(t *testing.T) {
+	resolve := func(path string) *resolvedSuite {
+		dir := suiteTemp(t)
+		suiteWrite(t, dir, path, "saved")
+		source := suiteWrite(t, dir, "custom.json", `{"version":1,"cases":[{"id":"other","args":[]},{"id":"case","args":[],"stdin":{"file":"`+path+`"}}]}`)
+		suite, err := resolveSuite(source, runtime.GOOS, "case")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return suite
+	}
+	exit, changed := 0, 1
+	suite := resolve("bytes/in")
+	doc, refs, err := sourceDraft(suite, capture{exit: &exit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := decodeSuite(doc)
+	if err != nil || len(entry.Cases) != 1 || entry.Cases[0].ID != "case" || string(refs["bytes/in"]) != "saved" {
+		t.Fatal("lost selected case or resolved reference")
+	}
+	for _, got := range []capture{{exit: &changed}, {exit: &exit, stdout: []byte("x")}, {exit: &exit, stderr: []byte("x")}} {
+		if _, _, err := sourceDraft(suite, got); err == nil {
+			t.Fatal("reused a stale observation")
+		}
+	}
+	for _, path := range []string{"suite.json", "Suite.JSON/in"} {
+		if _, _, err := sourceDraft(resolve(path), capture{exit: &exit}); err == nil {
+			t.Fatalf("accepted conflicting reference %q", path)
+		}
+	}
+}
+
 func TestDraftLargerStream(t *testing.T) {
 	input := strings.Repeat("a", maxSuiteBytes-len(`{"version":1,"cases":[{"id":"case","args":["binary"],"input":{"data":""}}]}`))
 	source := checkSuite(t, `{"id":"case","args":["binary"],"input":{"data":"`+input+`"}}`)

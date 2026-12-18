@@ -272,7 +272,11 @@ more space is needed, it moves the largest encoded strings to files
 first. Equal bytes can share a file. If the document is still too large,
 Smokepod tries the shortest names for the most frequent references,
 including short names from the source suite. Each reference costs three
-extra JSON tokens, so both suite limits still apply.
+extra JSON tokens, so both suite limits still apply. If neither layout
+fits and the exit and both streams are unchanged, Smokepod tries the
+selected case's original mix of inline values and file references. It
+copies the resolved bytes into the proposal. A reference that conflicts
+with the new `suite.json` prevents this fallback.
 Smokepod validates the complete proposal and refuses to overwrite an
 existing destination. An exit outside 0 through 255 cannot be recorded.
 

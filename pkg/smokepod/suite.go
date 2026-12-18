@@ -100,6 +100,10 @@ func (v *suiteValue) UnmarshalJSON(data []byte) error {
 type resolvedSuite struct {
 	Inventory Inventory
 	Cases     []resolvedCase
+
+	// A named selection can reuse its validated layout when drafting.
+	sourceCase *suiteCase
+	sourceRefs map[string][]byte
 }
 
 type resolvedCase struct {
@@ -204,6 +208,10 @@ func loadSuite(path, platform, caseID string) (*resolvedSuite, error) {
 		if selected {
 			s.Cases = append(s.Cases, rc)
 			s.Inventory.Cases = append(s.Inventory.Cases, rc.SelectedCase)
+			if caseID != "" {
+				s.sourceCase = &c
+				s.sourceRefs = src.refs
+			}
 		}
 	}
 	if len(s.Cases) == 0 {

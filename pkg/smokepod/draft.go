@@ -251,6 +251,10 @@ func encodeDraft(c resolvedCase, got capture, compact bool, value func([]byte) s
 			entry.Expect.Files[path] = value(c.Expected[path])
 		}
 	}
+	return marshalDraft(entry, compact)
+}
+
+func marshalDraft(entry suiteCase, compact bool) ([]byte, error) {
 	doc, err := json.Marshal(suiteDocument{Version: 1, Cases: []suiteCase{entry}}, json.Deterministic(true), json.OmitZeroStructFields(compact), jsontext.WithIndent("  "), jsontext.Multiline(!compact))
 	if !compact {
 		doc = append(doc, '\n')
@@ -371,7 +375,7 @@ func compactDraft(suite *resolvedSuite, got capture) ([]byte, map[string][]byte,
 		}
 	}
 	if size > maxSuiteBytes || tokensLeft < 0 {
-		return nil, nil, fmt.Errorf("draft exceeds suite byte or token limit")
+		return sourceDraft(suite, got)
 	}
 	refs := make(map[string][]byte)
 	doc, err = encodeDraft(c, got, true, func(data []byte) suiteValue {
@@ -383,6 +387,22 @@ func compactDraft(suite *resolvedSuite, got capture) ([]byte, map[string][]byte,
 		return suiteValue{text: string(data)}
 	})
 	return doc, refs, err
+}
+
+func sourceDraft(suite *resolvedSuite, got capture) ([]byte, map[string][]byte, error) {
+	c := suite.Cases[0]
+	if suite.sourceCase == nil || c.Exit != *got.exit || !bytes.Equal(c.Stdout, got.stdout) || !bytes.Equal(c.Stderr, got.stderr) {
+		return nil, nil, fmt.Errorf("draft exceeds suite byte or token limit")
+	}
+	// A custom source filename can leave suite.json available as a reference.
+	for path := range suite.sourceRefs {
+		first, _, _ := strings.Cut(path, "/")
+		if strings.EqualFold(first, "suite.json") {
+			return nil, nil, fmt.Errorf("draft reference %s conflicts with suite.json", suiteName(path))
+		}
+	}
+	doc, err := marshalDraft(*suite.sourceCase, true)
+	return doc, suite.sourceRefs, err
 }
 
 func saveDraft(ctx context.Context, parent *os.Root, name string, suite *resolvedSuite, got capture) (err error) {
