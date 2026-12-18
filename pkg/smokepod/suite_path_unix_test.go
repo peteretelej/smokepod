@@ -5,6 +5,7 @@ package smokepod
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -33,6 +34,33 @@ func TestSuitePhysicalParent(t *testing.T) {
 		if len(got.Cases) != 1 || got.Cases[0].ID != "real" {
 			t.Errorf("resolved %q to %v, want the physical parent", path, got.Cases)
 		}
+	}
+}
+
+func TestSuiteDeepWorkingDirectory(t *testing.T) {
+	t.Chdir(suiteTemp(t))
+	// Cross Linux's 4096-byte getcwd limit using only short relative paths.
+	step := strings.Repeat("x", 200)
+	for range 21 {
+		if err := os.Mkdir(step, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(step); err != nil {
+			t.Fatal(err)
+		}
+	}
+	suiteWrite(t, ".", "suite.json", `{"version":1,"cases":[{"id":"deep","args":[]}]}`)
+	for _, path := range []string{".", "suite.json", ".././../" + step + "/" + step + "/suite.json"} {
+		got, err := ResolveSuite(path, "linux", "")
+		if err != nil || len(got.Cases) != 1 || got.Cases[0].ID != "deep" {
+			t.Errorf("ResolveSuite(%q) returned %v, %v", path, got.Cases, err)
+		}
+	}
+	if err := os.Symlink(".", "alias"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveSuite("alias/suite.json", "linux", ""); err == nil {
+		t.Fatal("accepted a relative path through a symlink")
 	}
 }
 

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 )
 
 type suitePaths map[string]string
@@ -55,51 +54,58 @@ func portableComponent(name string) bool {
 	return !(len(base) == 4 && (base[:3] == "COM" || base[:3] == "LPT") && base[3] >= '0' && base[3] <= '9')
 }
 
-func absoluteSuitePath(path string) (string, error) {
-	if runtime.GOOS == "windows" || filepath.IsAbs(path) {
-		return filepath.Abs(path)
-	}
-	// On Unix, filepath.Abs can use a symlink in PWD and clean away
-	// the link when resolving "..", selecting a different parent.
-	wd, err := syscall.Getwd()
-	if err != nil {
-		return "", os.NewSyscallError("getwd", err)
-	}
-	return filepath.Join(wd, path), nil
-}
-
-func openSuite(path string) (*os.Root, string, error) {
+func splitSuitePath(path string) (string, []string, error) {
 	if path == "" {
-		return nil, "", fmt.Errorf("provide a file or directory")
+		return "", nil, fmt.Errorf("provide a file or directory")
 	}
 	// Cleaning would erase a link or missing directory before Lstat sees it.
 	raw := strings.TrimPrefix(path, filepath.VolumeName(path))
-	named := false
+	var names []string
+	parents := 0
 	for part := range strings.SplitSeq(filepath.ToSlash(raw), "/") {
 		switch part {
 		case "", ".":
 		case "..":
-			if named {
-				return nil, "", fmt.Errorf("suite path cannot backtrack over a named component")
+			if len(names) != 0 {
+				return "", nil, fmt.Errorf("suite path cannot backtrack over a named component")
 			}
+			parents++
 		default:
-			named = true
+			names = append(names, part)
 		}
 	}
-	abs, err := absoluteSuitePath(path)
+	if runtime.GOOS != "windows" {
+		if filepath.IsAbs(path) {
+			return "/", names, nil
+		}
+		// Let the kernel resolve leading parents without consulting PWD
+		// or requiring the full working directory to fit in a pathname.
+		if parents > 0 {
+			return strings.Repeat("../", parents), names, nil
+		}
+		return ".", names, nil
+	}
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, "", err
+		return "", nil, err
 	}
 	volume := filepath.VolumeName(abs)
 	if len(volume) > 2 {
-		return nil, "", fmt.Errorf("expected a local suite path")
+		return "", nil, fmt.Errorf("expected a local suite path")
 	}
 	anchor := volume + string(filepath.Separator)
+	return anchor, strings.Split(strings.TrimPrefix(abs, anchor), string(filepath.Separator)), nil
+}
+
+func openSuite(path string) (*os.Root, string, error) {
+	anchor, parts, err := splitSuitePath(path)
+	if err != nil {
+		return nil, "", err
+	}
 	root, err := os.OpenRoot(anchor)
 	if err != nil {
 		return nil, "", err
 	}
-	parts := strings.Split(strings.TrimPrefix(abs, anchor), string(filepath.Separator))
 	for i, name := range parts {
 		if name == "" {
 			continue

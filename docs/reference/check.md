@@ -76,8 +76,9 @@ for _, c := range inventory.Cases {
 Import `github.com/peteretelej/smokepod/pkg/smokepod`. Pass an explicit
 local file or a directory containing `suite.json`. No directory search runs.
 Leading parent steps such as `../suite.json` are allowed. On Unix, relative
-paths start at the physical working directory, even when the shell's `PWD`
-contains a symbolic link. A `..` after a named component, as in
+paths start at the physical working directory. This works even when the
+shell's `PWD` contains a symbolic link or the full working directory path
+exceeds the system's path length limit. A `..` after a named component, as in
 `link/../suite.json`, fails because cleaning the path could hide a link or
 a missing directory.
 Use an empty third argument to select every enabled case on the named
