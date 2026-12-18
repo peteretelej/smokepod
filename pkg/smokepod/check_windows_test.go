@@ -1,6 +1,7 @@
 package smokepod
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,44 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+func TestCheckWindowsCleanup(t *testing.T) {
+	for _, mode := range []string{"released", "held"} {
+		t.Run(mode, func(t *testing.T) {
+			base := suiteTemp(t)
+			info, err := os.Lstat(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &workspace{base: base, info: info}
+			file, err := os.Create(filepath.Join(base, "peer.exe"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			if err := os.Remove(file.Name()); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+				t.Fatalf("test requires a file locked against deletion: %v", err)
+			}
+			if mode == "held" {
+				deadline := time.Now().Add(100 * time.Millisecond)
+				err := cleanupWorkspaces([]*workspace{w}, deadline)
+				if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected persistent lock and deadline: %v", err)
+				}
+				return
+			}
+			released := make(chan error, 1)
+			time.AfterFunc(50*time.Millisecond, func() { released <- file.Close() })
+			err = cleanupWorkspaces([]*workspace{w}, time.Now().Add(cleanupTimeout))
+			if closeErr := <-released; closeErr != nil || err != nil {
+				t.Fatalf("release: %v, cleanup: %v", closeErr, err)
+			}
+			if _, err := os.Lstat(base); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("workspace remained: %v", err)
+			}
+		})
+	}
+}
 
 func assertStopped(t *testing.T, pid int) {
 	t.Helper()

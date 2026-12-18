@@ -21,6 +21,10 @@ type ownedProcess struct {
 
 func canExecute(path string) bool { return unix.Access(path, unix.X_OK) == nil }
 
+func removeWorkspaceEntry(root *os.Root, name string, _ time.Time) error {
+	return root.Remove(name)
+}
+
 func validArguments(path string, args []string) bool {
 	size := len(path)
 	for _, arg := range args {

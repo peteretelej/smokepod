@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 )
 
@@ -173,12 +174,14 @@ func (result *CheckResult) checkFiles(w *workspace, deadline time.Time, remainin
 		if !time.Now().Before(deadline) {
 			return errors.Join(err, context.DeadlineExceeded)
 		}
-		kind, data, fileErr := observeFile(w.root, path, min(maxReferenceBytes, max(0, *remaining)))
+		kind, data, fileErr := observeFile(w.root, path, min(maxReferenceBytes, max(0, atomic.LoadInt64(remaining))))
 		if fileErr != nil {
 			err = errors.Join(err, fmt.Errorf("files/%s: %w", path, fileErr))
 			continue
 		}
-		*remaining -= int64(len(data))
+		if len(data) != 0 && atomic.AddInt64(remaining, -int64(len(data))) < 0 {
+			return errors.Join(err, fmt.Errorf("files/%s: aggregate byte limit exceeded", path))
+		}
 		want := "file"
 		if files[path].Absent {
 			want = "absent"

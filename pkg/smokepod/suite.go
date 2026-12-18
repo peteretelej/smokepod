@@ -124,10 +124,11 @@ type resolvedCase struct {
 }
 
 type suiteSource struct {
-	root      *os.Root
-	paths     suitePaths
-	refs      map[string][]byte
-	remaining int64
+	root        *os.Root
+	paths       suitePaths
+	refs        map[string][]byte
+	remaining   int64
+	patternCost int
 }
 
 // ResolveSuite validates a suite and returns the cases eligible on platform.

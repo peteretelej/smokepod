@@ -14,11 +14,13 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"sync/atomic"
 )
 
 const (
 	mcpVersion = "2025-11-25"
 	maxFrame   = 1 << 20
+	maxFrames  = 256
 	maxPages   = 32
 	maxTools   = 512
 )
@@ -49,12 +51,42 @@ type MCPLaunch struct {
 }
 
 type mcpWire struct {
-	ctx    context.Context
-	in     io.Writer
-	out    *bufio.Reader
-	log    *MCPLaunch
-	sent   int
-	frames int
+	ctx       context.Context
+	in        io.Writer
+	out       <-chan mcpFrame
+	log       *MCPLaunch
+	sent      int
+	remaining *int64
+}
+
+type mcpFrame struct {
+	data []byte
+	more bool
+}
+
+// The queue holds at most one connection's bounded input. Keep reading
+// while a large request or pong blocks the single writer.
+func readFrames(ctx context.Context, stdout io.Reader, out chan<- mcpFrame) error {
+	reader := bufio.NewReaderSize(stdout, maxFrame+1)
+	for n := 0; ; n++ {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		line, err := reader.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			return fmt.Errorf("MCP frame byte limit exceeded")
+		}
+		if err == io.EOF && len(line) == 0 {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("missing or incomplete MCP frame: %w", err)
+		}
+		if n >= maxFrames {
+			return fmt.Errorf("MCP frame count exceeded")
+		}
+		out <- mcpFrame{data: bytes.Clone(line[:len(line)-1]), more: reader.Buffered() != 0}
+	}
 }
 
 // Keep IDs unpredictable so a queued unsolicited response cannot satisfy
@@ -77,6 +109,12 @@ func (m *mcpWire) send(msg map[string]any) (*Evidence, error) {
 	m.sent += len(data) + 1
 	if len(data) > maxFrame || m.sent > maxStreamBytes {
 		return nil, fmt.Errorf("MCP request byte limit exceeded")
+	}
+	if err := context.Cause(m.ctx); err != nil {
+		return nil, err
+	}
+	if left := atomic.LoadInt64(m.remaining); left < 0 || left == 0 && msg["method"] != nil {
+		return nil, fmt.Errorf("MCP aggregate byte limit exceeded")
 	}
 	if _, err = m.in.Write(append(data, '\n')); err != nil {
 		return nil, fmt.Errorf("MCP stdin: %w", err)
@@ -121,97 +159,172 @@ func rpcInteger(v any) (int64, bool) {
 	return i, err == nil
 }
 
-func (m *mcpWire) receive(pending *MCPExchange) (map[string]any, error) {
-	for {
+// The decoder already validated number syntax. Peer integers need not
+// fit our generated ID range or the signed error-code representation.
+func integerToken(v any) bool {
+	n, ok := v.(jsontext.Value)
+	return ok && !bytes.ContainsAny(n, ".eE")
+}
+
+func validPeerID(v any) bool {
+	_, str := v.(string)
+	return str || integerToken(v)
+}
+
+func optionalField[T any](obj map[string]any, key string) bool {
+	value, present := obj[key]
+	_, ok := value.(T)
+	return !present || ok
+}
+
+func validNotification(method string, params map[string]any) bool {
+	switch method {
+	case "ping":
+		return false
+	case "notifications/message":
+		_, data := params["data"]
+		switch params["level"] {
+		case "alert", "critical", "debug", "emergency", "error", "info", "notice", "warning":
+			return data && optionalField[string](params, "logger")
+		}
+		return false
+	case "notifications/progress":
+		_, progress := params["progress"].(jsontext.Value)
+		return progress && validPeerID(params["progressToken"]) && optionalField[jsontext.Value](params, "total") && optionalField[string](params, "message")
+	case "notifications/cancelled":
+		id, present := params["requestId"]
+		return params != nil && (!present || validPeerID(id)) && optionalField[string](params, "reason")
+	case "notifications/resources/updated":
+		_, ok := params["uri"].(string)
+		return ok
+	case "notifications/elicitation/complete":
+		_, ok := params["elicitationId"].(string)
+		return ok
+	case "notifications/tasks/status":
+		for _, key := range []string{"taskId", "createdAt", "lastUpdatedAt"} {
+			if _, ok := params[key].(string); !ok {
+				return false
+			}
+		}
+		ttl, present := params["ttl"]
+		poll, hasPoll := params["pollInterval"]
+		switch params["status"] {
+		case "working", "input_required", "completed", "failed", "cancelled":
+			return present && (ttl == nil || integerToken(ttl)) && (!hasPoll || integerToken(poll)) && optionalField[string](params, "statusMessage")
+		}
+		return false
+	}
+	return true
+}
+
+func (m *mcpWire) receive(pending *MCPExchange, drain bool) (map[string]any, error) {
+	var result map[string]any
+	// Finish messages received alongside a reply before sending the next
+	// request or closing stdin. After closing, drain to EOF.
+	for more := false; pending != nil || more || drain || len(m.out) != 0; {
+		frame, ok := <-m.out
 		if err := context.Cause(m.ctx); err != nil {
 			return nil, err
 		}
-		line, err := m.out.ReadSlice('\n')
-		if err == bufio.ErrBufferFull {
-			return nil, fmt.Errorf("MCP frame byte limit exceeded")
+		if !ok {
+			if pending != nil {
+				return nil, fmt.Errorf("missing MCP reply: %w", io.EOF)
+			}
+			break
 		}
-		if err == io.EOF && len(line) == 0 && pending == nil {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, fmt.Errorf("missing or incomplete MCP frame: %w", err)
-		}
-		m.frames++
-		if m.frames > 256 {
-			return nil, fmt.Errorf("MCP frame count exceeded")
-		}
-		line = line[:len(line)-1]
-		msg, err := decodeFrame(line)
+		more = frame.more
+		msg, err := decodeFrame(frame.data)
 		if err != nil {
 			return nil, err
 		}
-		id, hasID := msg["id"]
-		_, result := msg["result"]
-		_, failure := msg["error"]
-		params, hasParams := msg["params"]
-		if method, present := msg["method"]; present {
-			name, _ := method.(string)
-			_, object := params.(map[string]any)
-			if result || failure || name == "" || hasParams && !object {
-				return nil, fmt.Errorf("malformed server message")
-			}
-			if !hasID {
-				if name == "ping" {
-					return nil, fmt.Errorf("ping requires a request ID")
-				}
-				m.log.Notifications++
-				continue
-			}
-			_, number := rpcInteger(id)
-			_, str := id.(string)
-			if name != "ping" || !number && !str {
-				return nil, fmt.Errorf("unsupported server request or ID")
-			}
-			if _, err := m.send(map[string]any{"id": id, "result": map[string]any{}}); err != nil {
+		if _, present := msg["method"]; present {
+			if err := m.serverMessage(msg); err != nil {
 				return nil, err
 			}
-			m.log.Pings++
 			continue
 		}
 		if pending == nil {
 			return nil, fmt.Errorf("unsolicited MCP reply")
 		}
-		value, ok := rpcInteger(id)
-		if !ok || value != pending.ID || result == failure || hasParams {
-			return nil, fmt.Errorf("invalid JSON-RPC envelope or response ID")
+		result, err = pending.acceptReply(msg, frame.data)
+		if err != nil {
+			return nil, err
 		}
-		ev := evidence("json", line)
-		pending.Reply = &ev
-		if failure {
-			obj, _ := msg["error"].(map[string]any)
-			code, number := rpcInteger(obj["code"])
-			_, message := obj["message"].(string)
-			if !number || !message {
-				return nil, fmt.Errorf("invalid JSON-RPC error")
-			}
-			pending.Kind = "error"
-			pending.ErrorCode = &code
-			return nil, nil
-		}
-		obj, ok := msg["result"].(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("expected a result object")
-		}
-		if pending.Method == "tools/call" {
-			if err := validateToolResult(obj); err != nil {
-				return nil, err
-			}
-			if obj["isError"] == true {
-				pending.Kind = "toolError"
-				return obj, nil
-			}
-		}
-		pending.Kind = "result"
-		return obj, nil
+		pending = nil
 	}
+	return result, nil
+}
+
+func (m *mcpWire) serverMessage(msg map[string]any) error {
+	name, _ := msg["method"].(string)
+	params, _ := msg["params"].(map[string]any)
+	_, result := msg["result"]
+	_, failure := msg["error"]
+	if result || failure || name == "" || !optionalField[map[string]any](msg, "params") || !optionalField[map[string]any](params, "_meta") {
+		return fmt.Errorf("malformed server message")
+	}
+	id, hasID := msg["id"]
+	if !hasID {
+		if !validNotification(name, params) {
+			return fmt.Errorf("invalid server notification %s", suiteName(name))
+		}
+		m.log.Notifications++
+		return nil
+	}
+	meta, _ := params["_meta"].(map[string]any)
+	token, hasToken := meta["progressToken"]
+	if name != "ping" || !validPeerID(id) || hasToken && !validPeerID(token) {
+		return fmt.Errorf("unsupported server request or ID")
+	}
+	if _, err := m.send(map[string]any{"id": id, "result": map[string]any{}}); err != nil {
+		return err
+	}
+	m.log.Pings++
+	return nil
+}
+
+func (x *MCPExchange) acceptReply(msg map[string]any, line []byte) (map[string]any, error) {
+	_, result := msg["result"]
+	_, failure := msg["error"]
+	_, hasParams := msg["params"]
+	value, ok := rpcInteger(msg["id"])
+	if !ok || value != x.ID || result == failure || hasParams {
+		return nil, fmt.Errorf("invalid JSON-RPC envelope or response ID")
+	}
+	ev := evidence("json", line)
+	x.Reply = &ev
+	if failure {
+		obj, _ := msg["error"].(map[string]any)
+		code, number := rpcInteger(obj["code"])
+		_, message := obj["message"].(string)
+		if !number || !message {
+			return nil, fmt.Errorf("invalid JSON-RPC error")
+		}
+		x.Kind = "error"
+		x.ErrorCode = &code
+		return nil, nil
+	}
+	obj, ok := msg["result"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("expected a result object")
+	}
+	if x.Method == "tools/call" {
+		if err := validateToolResult(obj); err != nil {
+			return nil, err
+		}
+		if obj["isError"] == true {
+			x.Kind = "toolError"
+			return obj, nil
+		}
+	}
+	x.Kind = "result"
+	return obj, nil
 }
 
 func (m *mcpWire) exchange(method string, params map[string]any) (map[string]any, error) {
+	if _, err := m.receive(nil, false); err != nil {
+		return nil, err
+	}
 	tool, _ := params["name"].(string)
 	id := requestID()
 	for slices.ContainsFunc(m.log.Exchanges, func(x MCPExchange) bool { return x.ID == id }) {
@@ -224,7 +337,7 @@ func (m *mcpWire) exchange(method string, params map[string]any) (map[string]any
 	if err != nil {
 		return nil, err
 	}
-	result, err := m.receive(x)
+	result, err := m.receive(x, false)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", method, err)
 	}
@@ -322,6 +435,27 @@ func validateToolResult(result map[string]any) error {
 }
 
 func validContent(obj map[string]any) bool {
+	if !optionalField[map[string]any](obj, "_meta") || !optionalField[map[string]any](obj, "annotations") {
+		return false
+	}
+	if a, ok := obj["annotations"].(map[string]any); ok {
+		if !optionalField[string](a, "lastModified") || !optionalField[[]any](a, "audience") {
+			return false
+		}
+		audience, _ := a["audience"].([]any)
+		for _, role := range audience {
+			if role != "user" && role != "assistant" {
+				return false
+			}
+		}
+		if priority, present := a["priority"]; present {
+			n, _ := priority.(jsontext.Value)
+			value, err := strconv.ParseFloat(string(n), 64)
+			if err != nil || value < 0 || value > 1 {
+				return false
+			}
+		}
+	}
 	validData := func(value any) bool {
 		b, ok := value.(string)
 		if !ok {
@@ -340,14 +474,33 @@ func validContent(obj map[string]any) bool {
 	case "resource_link":
 		name, _ := obj["name"].(string)
 		uri, _ := obj["uri"].(string)
-		return name != "" && uri != ""
+		size, present := obj["size"]
+		if !optionalField[[]any](obj, "icons") || present && !integerToken(size) {
+			return false
+		}
+		icons, _ := obj["icons"].([]any)
+		for _, item := range icons {
+			icon, _ := item.(map[string]any)
+			_, src := icon["src"].(string)
+			theme, hasTheme := icon["theme"]
+			if !src || hasTheme && theme != "dark" && theme != "light" || !optionalField[string](icon, "mimeType") || !optionalField[[]any](icon, "sizes") {
+				return false
+			}
+			sizes, _ := icon["sizes"].([]any)
+			for _, size := range sizes {
+				if _, ok := size.(string); !ok {
+					return false
+				}
+			}
+		}
+		return name != "" && uri != "" && optionalField[string](obj, "description") && optionalField[string](obj, "title") && optionalField[string](obj, "mimeType")
 	case "resource":
 		resource, _ := obj["resource"].(map[string]any)
 		uri, _ := resource["uri"].(string)
 		text, hasText := resource["text"]
 		blob, hasBlob := resource["blob"]
 		_, ok := text.(string)
-		return uri != "" && hasText != hasBlob && (ok || validData(blob))
+		return uri != "" && hasText != hasBlob && (ok || validData(blob)) && optionalField[string](resource, "mimeType") && optionalField[map[string]any](resource, "_meta")
 	}
 	return false
 }

@@ -1,7 +1,6 @@
 package smokepod
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -16,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,11 +36,12 @@ type MCPStep struct {
 }
 
 type mcpCase struct {
-	w         *workspace
-	c         resolvedCase
-	remaining *int64
-	values    map[string]jsontext.Value
-	result    CheckResult
+	w          *workspace
+	c          resolvedCase
+	remaining  *int64
+	values     map[string]jsontext.Value
+	result     CheckResult
+	activeStep int
 }
 
 func observeMCP(ctx context.Context, w *workspace, target executable, c resolvedCase, remaining *int64) (*mcpCase, error) {
@@ -52,15 +53,11 @@ func observeMCP(ctx context.Context, w *workspace, target executable, c resolved
 		return &session, fmt.Errorf("stage executable: %w", err)
 	}
 	for log.Unrun > 0 {
-		start := len(log.Steps)
+		session.activeStep = len(log.Steps) + 1
 		var stopped bool
 		stopped, err = session.connection(ctx, target, staged)
 		if err != nil {
-			step := max(start+1, len(log.Steps))
-			if log.Unrun > 0 && c.sequence[len(log.Steps)].Restart != nil {
-				step = len(log.Steps) + 1
-			}
-			err = fmt.Errorf("MCP step %d (%d unrun): %w", step, log.Unrun, err)
+			err = fmt.Errorf("MCP step %d (%d unrun): %w", session.activeStep, log.Unrun, err)
 			if !stopped {
 				return &session, err
 			}
@@ -72,6 +69,23 @@ func observeMCP(ctx context.Context, w *workspace, target executable, c resolved
 	}
 	err = session.result.finalFiles(ctx, w, c, remaining, err)
 	return &session, err
+}
+
+type mcpStream struct {
+	file      *os.File
+	remaining *int64
+	read      int64
+}
+
+// Both read pumps and live file checkpoints spend the same run allowance.
+func (r *mcpStream) Read(p []byte) (int, error) {
+	limit := min(maxStreamBytes-r.read, atomic.LoadInt64(r.remaining))
+	n, err := r.file.Read(p[:min(int64(len(p)), max(0, limit)+1)])
+	r.read += int64(n)
+	if atomic.AddInt64(r.remaining, -int64(n)) < 0 || r.read > maxStreamBytes {
+		return 0, fmt.Errorf("MCP stream or aggregate byte limit exceeded")
+	}
+	return n, err
 }
 
 func (s *mcpCase) connection(ctx context.Context, target, staged executable) (bool, error) {
@@ -103,17 +117,22 @@ func (s *mcpCase) connection(ctx context.Context, target, staged executable) (bo
 	if err != nil {
 		cancel(err)
 	}
-	limit := min(*s.remaining, int64(maxStreamBytes))
-	stdout := &io.LimitedReader{R: streams.parent[1], N: limit + 1}
-	wire := mcpWire{ctx: ctx, in: streams.parent[0], out: bufio.NewReaderSize(stdout, maxFrame+1), log: launch}
-	done := make(chan error, 2)
+	frames := make(chan mcpFrame, maxFrames)
+	wire := mcpWire{ctx: ctx, in: streams.parent[0], out: frames, log: launch, remaining: s.remaining}
+	done := make(chan error, 3)
+	go func() {
+		readErr := readFrames(ctx, &mcpStream{file: streams.parent[1], remaining: s.remaining}, frames)
+		if readErr != nil {
+			cancel(readErr)
+		}
+		close(frames)
+		done <- readErr
+	}()
 	var stderr []byte
 	go func() {
-		b, readErr := io.ReadAll(io.LimitReader(streams.parent[2], limit+1))
-		if int64(len(b)) > limit {
-			readErr = fmt.Errorf("stderr byte limit exceeded")
-		}
+		b, readErr := io.ReadAll(&mcpStream{file: streams.parent[2], remaining: s.remaining})
 		if readErr != nil {
+			readErr = fmt.Errorf("stderr: %w", readErr)
 			cancel(readErr)
 		} else {
 			stderr = b
@@ -122,12 +141,15 @@ func (s *mcpCase) connection(ctx context.Context, target, staged executable) (bo
 	}()
 	go func() {
 		runErr := s.drive(&wire)
+		if runErr == nil {
+			_, runErr = wire.receive(nil, false)
+		}
 		if runErr != nil {
 			cancel(runErr)
 		}
 		runErr = errors.Join(runErr, streams.parent[0].Close())
 		if runErr == nil {
-			_, runErr = wire.receive(nil)
+			_, runErr = wire.receive(nil, true)
 		}
 		if runErr != nil {
 			cancel(runErr)
@@ -140,7 +162,7 @@ func (s *mcpCase) connection(ctx context.Context, target, staged executable) (bo
 	exit, signal, cleanup := proc.finish(time.Now().Add(cleanupTimeout))
 	timer := time.NewTimer(cleanupTimeout)
 	defer timer.Stop()
-	for n := 0; n < 2; {
+	for n := 0; n < 3; {
 		select {
 		case e := <-done:
 			if e != nil && !errors.Is(err, e) {
@@ -160,10 +182,6 @@ func (s *mcpCase) connection(ctx context.Context, target, staged executable) (bo
 	if stderr != nil {
 		ev := evidence("bytes", stderr)
 		launch.Stderr = &ev
-	}
-	*s.remaining -= int64(len(stderr)) + limit + 1 - stdout.N
-	if stdout.N == 0 || *s.remaining < 0 {
-		err = errors.Join(err, fmt.Errorf("MCP stream or aggregate byte limit exceeded"))
 	}
 	if signal != "" {
 		err = errors.Join(err, fmt.Errorf("signal: %s", signal))
@@ -188,6 +206,7 @@ func (s *mcpCase) drive(m *mcpWire) error {
 			return err
 		}
 		step, spec := s.c.sequence[i], s.c.Steps[i]
+		s.activeStep = i + 1
 		if step.Restart != nil && i != first {
 			return nil
 		}
@@ -228,8 +247,11 @@ func (s *mcpCase) drive(m *mcpWire) error {
 			if err != nil || fileErr != nil {
 				return errors.Join(err, fileErr)
 			}
+			if atomic.LoadInt64(s.remaining) < 0 {
+				return fmt.Errorf("MCP aggregate byte limit exceeded")
+			}
 			x := m.log.Exchanges[len(m.log.Exchanges)-1]
-			if err := s.grade(prefix, step, observed, result, x); err != nil {
+			if err := s.grade(m.ctx, prefix, step, observed, result, x); err != nil {
 				return err
 			}
 			if len(s.result.Differences) > 0 {
@@ -334,7 +356,10 @@ func (s *mcpCase) expand(v any, budget *int, root bool) (any, error) {
 	}
 }
 
-func (s *mcpCase) grade(prefix string, step suiteStep, out *MCPStep, result map[string]any, x MCPExchange) error {
+func (s *mcpCase) grade(ctx context.Context, prefix string, step suiteStep, out *MCPStep, result map[string]any, x MCPExchange) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	want := step.Expect
 	compare := func(field string, expect, got any, found bool) error {
 		a, err := json.Marshal(expect, json.Deterministic(true))
@@ -354,7 +379,7 @@ func (s *mcpCase) grade(prefix string, step suiteStep, out *MCPStep, result map[
 	}
 	if want.ErrorCode != nil || x.ErrorCode != nil {
 		if want.ErrorCode == nil {
-			return compare("reply", "result", map[string]any{"errorCode": x.ErrorCode}, true)
+			return compare("reply", s.c.Steps[out.Index-1].Reply, map[string]any{"errorCode": x.ErrorCode}, true)
 		}
 		if x.ErrorCode == nil {
 			return compare("reply", map[string]any{"errorCode": want.ErrorCode}, x.Kind, true)
@@ -365,15 +390,27 @@ func (s *mcpCase) grade(prefix string, step suiteStep, out *MCPStep, result map[
 		return err
 	}
 	for _, p := range slices.Sorted(maps.Keys(want.Values)) {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 		v, ok := selectedValue(result, p)
 		if err := compare("values"+string(p), want.Values[p], v, ok); err != nil {
 			return err
 		}
 	}
+	work := int64(maxMatchWork)
 	for _, p := range slices.Sorted(maps.Keys(want.patterns)) {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 		v, ok := selectedValue(result, p)
 		text, isString := v.(string)
-		if !isString || !want.patterns[p].MatchString(text) {
+		pattern := want.patterns[p]
+		work -= int64(pattern.cost) * int64(len(text)+1)
+		if work < 0 {
+			return fmt.Errorf("response match work limit exceeded")
+		}
+		if !isString || !pattern.MatchString(text) {
 			actual := Evidence{Kind: "missing"}
 			if ok {
 				data, err := json.Marshal(v, json.Deterministic(true))
@@ -389,6 +426,9 @@ func (s *mcpCase) grade(prefix string, step suiteStep, out *MCPStep, result map[
 		return nil
 	}
 	for _, name := range slices.Sorted(maps.Keys(step.Capture)) {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 		capture := step.Capture[name]
 		value, ok := selectedValue(result, *capture.From)
 		var problem string
@@ -399,6 +439,10 @@ func (s *mcpCase) grade(prefix string, step suiteStep, out *MCPStep, result map[
 			problem = "null"
 		case capture.pattern != nil:
 			text, isString := value.(string)
+			work -= int64(capture.pattern.cost) * int64(len(text)+1) * int64(capture.pattern.NumSubexp()+1)
+			if work < 0 {
+				return fmt.Errorf("capture %q match work limit exceeded", name)
+			}
 			matches := capture.pattern.FindAllStringSubmatch(text, 2)
 			switch {
 			case !isString:
@@ -421,7 +465,7 @@ func (s *mcpCase) grade(prefix string, step suiteStep, out *MCPStep, result map[
 		if err != nil {
 			return err
 		}
-		if len(data) > 128<<10 {
+		if len(data) > maxCaptureBytes {
 			return fmt.Errorf("capture %q exceeds byte limit", name)
 		}
 		out.Captures[name] = evidence("json", data)

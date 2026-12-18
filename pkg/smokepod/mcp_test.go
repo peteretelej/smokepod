@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -64,6 +65,10 @@ func TestMCPSession(t *testing.T) {
 		func(m *MCPSession) { m.Launches = m.Launches[:1] },
 		func(m *MCPSession) { m.Steps = m.Steps[:2]; m.Unrun = 2 },
 		func(m *MCPSession) { m.Steps[0].Captures = nil },
+		func(m *MCPSession) { m.Steps[0].Captures["text"] = evidence("json", nil) },
+		func(m *MCPSession) { m.Steps[0].Captures["text"] = evidence("json", make([]byte, (128<<10)+1)) },
+		func(m *MCPSession) { *m.Launches[0].Initialized = evidence("json", nil) },
+		func(m *MCPSession) { *m.Launches[0].Initialized = evidence("json", make([]byte, maxFrame+1)) },
 		func(m *MCPSession) { m.Launches[1].Exchanges[3].Reply = nil },
 		func(m *MCPSession) { m.Launches[0].Exit = nil },
 		func(m *MCPSession) { m.Launches[0].Exchanges[1].Kind = "error" },
@@ -136,7 +141,7 @@ func TestMCPPreflight(t *testing.T) {
 
 func TestMCPProtocol(t *testing.T) {
 	exe := mcpTarget(t)
-	for _, mode := range strings.Fields("init version capability missing-tool duplicate-tool cycle pages string-id wrong-id stale double duplicate both badreq baderror badnotify malformed invalid-utf8 partial empty nonbool badcontent oversized chatter stderr-overflow badexit restart hardlink huge-capture drop block hangexit") {
+	for _, mode := range strings.Fields("init version capability missing-tool duplicate-tool cycle pages string-id wrong-id stale double duplicate both badreq baderror badnotify emptylog malformed invalid-utf8 partial empty nonbool badcontent badmeta badannotations oversized chatter stderr-overflow badexit restart hardlink huge-capture drop block hangexit") {
 		t.Run(mode, func(t *testing.T) {
 			steps := echoStep
 			switch mode {
@@ -144,6 +149,8 @@ func TestMCPProtocol(t *testing.T) {
 				steps += `,{"restart":true},` + echoStep
 			case "hardlink":
 				steps += `,{"write":{"path":"report","value":"overwritten"}},` + echoStep
+			case "badmeta", "badannotations":
+				steps = `{"call":"echo","arguments":{},"expect":{},"capture":{"id":{"from":"/content/0/text"}}},{"call":"echo","arguments":{"id":{"ref":"id"}},"expect":{}}`
 			case "huge-capture":
 				steps = `{"call":"echo","arguments":{},"expect":{},"capture":{"large":{"from":"/content/0/text"}}},{"call":"echo","arguments":{"many":[` + strings.Repeat(`{"ref":"large"},`, 9) + `0]},"expect":{}}`
 			case "drop", "block":
@@ -172,6 +179,14 @@ func TestMCPProtocol(t *testing.T) {
 			if mode == "restart" && len(p.MCP.Launches) != 2 || mode == "badexit" && len(p.MCP.Launches) != 1 {
 				t.Fatalf("restart evidence: %v %+v", err, p)
 			}
+			if (mode == "restart" || mode == "badexit") && !strings.Contains(err.Error(), "step 2") {
+				t.Fatal(err)
+			}
+			if mode == "badmeta" || mode == "badannotations" {
+				if !strings.Contains(err.Error(), "content block") || p.MCP.Unrun != 1 || len(p.MCP.Launches[0].Exchanges) != 4 || len(p.MCP.Steps[0].Captures) != 0 {
+					t.Fatalf("malformed content drove a later call: %v %+v", err, p.MCP)
+				}
+			}
 			if mode == "hardlink" && (!strings.Contains(err.Error(), "link") || p.MCP.Unrun != 1) {
 				t.Fatalf("write: %v", err)
 			}
@@ -198,6 +213,130 @@ func TestMCPProtocol(t *testing.T) {
 	})
 }
 
+func TestMCPMessageFields(t *testing.T) {
+	for _, tc := range []struct {
+		body  string
+		valid bool
+	}{
+		{`"type":"text","text":"","annotations":{"priority":0.8,"audience":["user","assistant"]},"_meta":{},"extra":false`, true},
+		{`"type":"text","text":"","annotations":{"priority":false}`, false},
+		{`"type":"image","data":"YQ==","mimeType":"image/png","annotations":{"audience":["other"]}`, false},
+		{`"type":"resource","resource":{"uri":"file:///x","text":"","_meta":null}`, false},
+		{`"type":"resource_link","uri":"file:///x","name":"x","icons":[{"src":"file:///i","sizes":[1]}]`, false},
+	} {
+		msg, err := decodeFrame([]byte(`{"jsonrpc":"2.0","content":[{` + tc.body + `}]}`))
+		if err != nil || (validateToolResult(msg) == nil) != tc.valid {
+			t.Errorf("content %s: %v", tc.body, err)
+		}
+	}
+	for _, tc := range []struct {
+		method, params string
+		valid          bool
+	}{
+		{"message", `{"level":"notice","data":null,"extra":true}`, true},
+		{"message", `{"level":"info"}`, false},
+		{"message", `{"level":"bad","data":false}`, false},
+		{"progress", `{"progressToken":"x","progress":0}`, true},
+		{"progress", `{"progressToken":1.5,"progress":0}`, false},
+		{"resources/updated", `{}`, false},
+		{"tasks/status", `{}`, false},
+		{"elicitation/complete", `{}`, false},
+		{"cancelled", `{"requestId":false}`, false},
+	} {
+		msg, err := decodeFrame([]byte(`{"jsonrpc":"2.0","method":"notifications/` + tc.method + `","params":` + tc.params + `}`))
+		wire := mcpWire{log: &MCPLaunch{}}
+		if err != nil || (wire.serverMessage(msg) == nil) != tc.valid {
+			t.Errorf("notification %s %s: %v", tc.method, tc.params, err)
+		}
+	}
+}
+
+func TestMCPInterleaved(t *testing.T) {
+	exe := mcpTarget(t)
+	for _, mode := range []string{"last-ping", "large-ping", "pressure"} {
+		t.Run(mode, func(t *testing.T) {
+			steps := echoStep
+			switch mode {
+			case "last-ping":
+				steps += `,{"restart":true},` + echoStep
+			case "pressure":
+				steps += `,{"call":"echo","arguments":{"large":"` + strings.Repeat("a", 512<<10) + `"},"expect":{}}`
+			}
+			r, err := Check(t.Context(), CheckOptions{Suite: mcpFixture(t, mode, steps), Target: exe})
+			if err != nil || !r.Passed() {
+				t.Fatal(err, r)
+			}
+			for _, l := range r.Results[0].MCP.Launches {
+				if mode == "last-ping" && l.Pings != 1 || mode == "large-ping" && l.Pings != 2 || mode == "pressure" && l.Notifications != 1 {
+					t.Fatalf("pings %d, notifications %d", l.Pings, l.Notifications)
+				}
+			}
+		})
+	}
+}
+
+func TestMCPObservationBudget(t *testing.T) {
+	target, err := openExecutable(mcpTarget(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 4096
+	data := strings.Repeat("x", size)
+	for _, mode := range []string{"normal", "stderr"} {
+		t.Run(mode, func(t *testing.T) {
+			doc := fmt.Sprintf(`{"id":"limited","input":{"mode":%q,"report":%q},"steps":[{"call":"echo","arguments":{},"expect":{"files":{"report":%q}}},%s]}`, mode, data, data, echoStep)
+			suite, err := resolveSuite(checkSuite(t, doc), runtime.GOOS, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := suite.Cases[0]
+			w, err := prepareWorkspace(t.Context(), c)
+			if w != nil {
+				t.Cleanup(func() {
+					if err := cleanupWorkspaces([]*workspace{w}, time.Now().Add(cleanupTimeout)); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			remaining := int64(size)
+			if mode == "stderr" {
+				remaining += 1<<20 - size/2
+			}
+			r, _, err := observeCase(t.Context(), w, target, c, &remaining)
+			if err == nil || !strings.Contains(err.Error(), "byte limit") || r.MCP.Unrun != 1 || len(r.MCP.Launches[0].Exchanges) != 4 || r.MCP.Launches[0].Exchanges[3].Reply == nil {
+				t.Fatalf("budget must stop before next call: %v %+v", err, r.MCP)
+			}
+		})
+	}
+}
+
+func TestMCPPatternLimits(t *testing.T) {
+	match := func(pattern string) string {
+		return fmt.Sprintf(`{"call":"echo","arguments":{},"expect":{"match":{"/content/0/text":%q}}}`, pattern)
+	}
+	for _, steps := range []string{match("(" + strings.Repeat("x", 40) + "){1000}"), `{"call":"echo","arguments":{},"expect":{},"capture":{"id":{"from":"/content/0/text","match":"(..........){1000}","group":1}}}`} {
+		if _, err := ResolveSuite(mcpFixture(t, "", steps), runtime.GOOS, ""); err == nil || !strings.Contains(err.Error(), "pattern") {
+			t.Errorf("expanded pattern accepted or wrong error: %v", err)
+		}
+	}
+	steps := strings.Repeat(match(".{500}")+",", 29) + match(".{500}")
+	cases := fmt.Sprintf(`{"id":"a","steps":[%s]},{"id":"b","steps":[%s]},{"id":"c","steps":[%s]}`, steps, steps, steps)
+	if _, err := ResolveSuite(checkSuite(t, cases), runtime.GOOS, ""); err == nil || !strings.Contains(err.Error(), "suite pattern") {
+		t.Errorf("combined pattern cost: %v", err)
+	}
+	target := mcpTarget(t)
+	for _, step := range []string{match(".{500}"), `{"call":"echo","arguments":{},"expect":{},"capture":{"id":{"from":"/content/0/text","match":"^(.{500})","group":1}}}`} {
+		suite := mcpFixture(t, "huge-capture", step+","+echoStep)
+		r, err := Check(t.Context(), CheckOptions{Suite: suite, Target: target})
+		if err == nil || !strings.Contains(err.Error(), "match work") || r.Errors[0].Partial.MCP.Unrun != 1 {
+			t.Errorf("full-input match budget: %v", err)
+		}
+	}
+}
+
 func TestMCPAssertions(t *testing.T) {
 	target := mcpTarget(t)
 	for _, tc := range []struct{ mode, expect, kind string }{
@@ -220,6 +359,7 @@ func TestMCPAssertions(t *testing.T) {
 		{"", `"expect":{},"capture":{"id":{"from":"/content/0/text","match":"^()id","group":1}}`, "capture/id"},
 		{"tool", `"expect":{"files":{"report":"initial"}}`, "files/report"},
 		{"rpc", `"expect":{"isError":true}`, "reply"},
+		{"rpc", `"expect":{}`, "reply"},
 		{"tool", `"expect":{"errorCode":-32002}`, "reply"},
 		{"rpc", `"expect":{"errorCode":-1}`, "errorCode"},
 	} {
@@ -233,6 +373,16 @@ func TestMCPAssertions(t *testing.T) {
 		}
 		if tc.mode != "" && !slices.Contains(fields(r.Results[0]), "files/report") {
 			t.Fatal("missed final change")
+		}
+		if tc.mode == "rpc" && tc.field == "reply" {
+			want := `"result"`
+			if strings.Contains(tc.checks, "isError") {
+				want = `"toolError"`
+			}
+			diff := r.Results[0].Differences[0]
+			if diff.Expected != evidence("json", []byte(want)) || diff.Actual != evidence("json", []byte(`{"errorCode":-32002}`)) {
+				t.Fatalf("reply evidence: %+v", diff)
+			}
 		}
 	}
 }

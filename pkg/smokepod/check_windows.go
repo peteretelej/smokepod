@@ -21,6 +21,23 @@ type ownedProcess struct {
 
 func canExecute(path string) bool { return strings.EqualFold(filepath.Ext(path), ".exe") }
 
+// A process can exit before Windows releases its executable for deletion.
+func removeWorkspaceEntry(root *os.Root, name string, deadline time.Time) error {
+	err := root.Remove(name)
+	for errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		info, statErr := root.Lstat(name)
+		if statErr != nil || !info.Mode().IsRegular() || suiteLink(info) {
+			return err
+		}
+		time.Sleep(min(10*time.Millisecond, time.Until(deadline)))
+		if !time.Now().Before(deadline) {
+			return err
+		}
+		err = root.Remove(name)
+	}
+	return err
+}
+
 func validArguments(path string, args []string) bool {
 	line := windows.ComposeCommandLine(append([]string{path}, args...))
 	return len(utf16.Encode([]rune(line))) < 32767

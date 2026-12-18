@@ -202,7 +202,7 @@ func emptyWorkspace(parent *os.Root, name string, info os.FileInfo, deadline tim
 			if !time.Now().Before(deadline) {
 				return context.DeadlineExceeded
 			}
-			removeErr := root.Remove(child)
+			removeErr := removeWorkspaceEntry(root, child, deadline)
 			if removeErr == nil {
 				continue
 			}

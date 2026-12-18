@@ -122,6 +122,10 @@ func (e *Evidence) hasBytes(kind string) bool {
 	return e != nil && e.Kind == kind && e.Bytes >= 0 && e.Bytes <= maxReferenceBytes && len(e.SHA256) == 64 && e.Preview != ""
 }
 
+func (e *Evidence) hasJSON(limit int) bool {
+	return e.hasBytes("json") && e.Bytes > 0 && e.Bytes <= limit
+}
+
 func (r Report) complete() error {
 	if r.Version != 1 || !suitePlatform(r.OS) || r.Arch == "" || len(r.SuiteDigest) != 64 || len(r.PlanDigest) != 64 || r.Target.Path == "" || len(r.Target.SHA256) != 64 {
 		return fmt.Errorf("incomplete report identity")
@@ -194,7 +198,7 @@ func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool
 	for i, launch := range m.Launches {
 		if launch.PID <= 0 || launch.Path == "" || launch.SHA256 != target.SHA256 || launch.Exit == nil || *launch.Exit != 0 || launch.Signal != "" ||
 			!launch.Stderr.hasBytes("bytes") || launch.Protocol != mcpVersion || launch.Server == "" || launch.Version == "" ||
-			!launch.Initialized.hasBytes("json") || len(launch.Tools) == 0 || len(launch.Exchanges) < 3 {
+			!launch.Initialized.hasJSON(maxFrame) || len(launch.Tools) == 0 || len(launch.Exchanges) < 3 {
 			return false
 		}
 		pageEnd := 1
@@ -206,8 +210,7 @@ func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool
 		}
 		ids := map[int64]bool{}
 		for j, x := range launch.Exchanges {
-			if ids[x.ID] || x.ID < 0 || x.ID >= 1<<53 || !x.Request.hasBytes("json") || !x.Reply.hasBytes("json") ||
-				x.Request.Bytes == 0 || x.Request.Bytes > maxFrame || x.Reply.Bytes == 0 || x.Reply.Bytes > maxFrame ||
+			if ids[x.ID] || x.ID < 0 || x.ID >= 1<<53 || !x.Request.hasJSON(maxFrame) || !x.Reply.hasJSON(maxFrame) ||
 				(x.Kind == "error") != (x.ErrorCode != nil) || j < pageEnd && x.Kind != "result" {
 				return false
 			}
@@ -257,7 +260,7 @@ func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool
 					}
 					for _, name := range want.Captures {
 						value := got.Captures[name]
-						if !value.hasBytes("json") {
+						if !value.hasJSON(maxCaptureBytes) {
 							return false
 						}
 					}

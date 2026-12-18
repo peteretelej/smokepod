@@ -7,11 +7,18 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strconv"
 )
 
-const maxSteps = 32
+const (
+	maxSteps            = 32
+	maxCaptureBytes     = 128 << 10
+	maxPatternCost      = 2048
+	maxSuitePatternCost = 32768
+	maxMatchWork        = 32 << 20
+)
 
 // Preserve number tokens, including integers outside the exact float64 range.
 var exactNumbers = json.WithUnmarshalers(json.UnmarshalFromFunc(func(d *jsontext.Decoder, out *any) error {
@@ -53,14 +60,14 @@ type stepExpect struct {
 	Values    map[jsontext.Pointer]any    `json:"values"`
 	Match     map[jsontext.Pointer]string `json:"match"`
 	Files     map[string]suiteValue       `json:"files"`
-	patterns  map[jsontext.Pointer]*regexp.Regexp
+	patterns  map[jsontext.Pointer]*responsePattern
 }
 
 type stepCapture struct {
 	From    *jsontext.Pointer `json:"from"`
 	Match   *string           `json:"match"`
 	Group   *int              `json:"group"`
-	pattern *regexp.Regexp
+	pattern *responsePattern
 }
 
 func (src *suiteSource) resolveSteps(c *resolvedCase, steps []suiteStep, paths suitePaths, selected bool) error {
@@ -95,11 +102,47 @@ func (src *suiteSource) resolveSteps(c *resolvedCase, steps []suiteStep, paths s
 	return nil
 }
 
-func compileMatch(pattern string) (*regexp.Regexp, error) {
+type responsePattern struct {
+	*regexp.Regexp
+	cost int
+}
+
+// Count before Simplify expands counted repeats into copies of the subtree.
+func expandedCost(re *syntax.Regexp) int {
+	cost := 1 + len(re.Rune)
+	for _, sub := range re.Sub {
+		cost += expandedCost(sub)
+		if cost > maxPatternCost {
+			return cost
+		}
+	}
+	if re.Op == syntax.OpRepeat {
+		cost *= max(re.Min+1, re.Max)
+	}
+	return cost
+}
+
+func (src *suiteSource) compileMatch(pattern string) (*responsePattern, error) {
 	if len(pattern) == 0 || len(pattern) > 512 {
 		return nil, fmt.Errorf("match must be 1 to 512 bytes")
 	}
-	return regexp.Compile(pattern)
+	tree, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return nil, err
+	}
+	cost := expandedCost(tree)
+	if cost > maxPatternCost {
+		return nil, fmt.Errorf("expanded pattern exceeds cost limit %d", maxPatternCost)
+	}
+	src.patternCost += cost
+	if src.patternCost > maxSuitePatternCost {
+		return nil, fmt.Errorf("suite pattern cost exceeds %d", maxSuitePatternCost)
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	return &responsePattern{re, cost}, nil
 }
 
 func (src *suiteSource) resolveStep(s *suiteStep, c *resolvedCase, paths suitePaths, names map[string]bool, selected bool) (StepRequirement, error) {
@@ -157,12 +200,12 @@ func (src *suiteSource) resolveStep(s *suiteStep, c *resolvedCase, paths suitePa
 			return req, fmt.Errorf("expect.values: invalid pointer %s", suiteName(string(p)))
 		}
 	}
-	e.patterns = make(map[jsontext.Pointer]*regexp.Regexp)
+	e.patterns = make(map[jsontext.Pointer]*responsePattern)
 	for p, v := range e.Match {
 		if !p.IsValid() {
 			return req, fmt.Errorf("expect.match: invalid pointer %s", suiteName(string(p)))
 		}
-		pattern, err := compileMatch(v)
+		pattern, err := src.compileMatch(v)
 		if err != nil {
 			return req, fmt.Errorf("expect.match: %w", err)
 		}
@@ -175,7 +218,7 @@ func (src *suiteSource) resolveStep(s *suiteStep, c *resolvedCase, paths suitePa
 			return req, fmt.Errorf("capture %s: require a unique name and valid from pointer", suiteName(name))
 		}
 		if cap.Match != nil {
-			re, err := compileMatch(*cap.Match)
+			re, err := src.compileMatch(*cap.Match)
 			if err != nil {
 				return req, fmt.Errorf("capture %s: %w", name, err)
 			}

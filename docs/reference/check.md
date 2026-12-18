@@ -177,9 +177,12 @@ an optional backup ID will select the wrong backup.
 Smokepod supports the [2025-11-25 lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 and [stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
 It requires that revision and the tools capability, follows discovery
-cursors, answers ping and accepts interleaved notifications. One request
-is outstanding at a time. Other server requests, unsupported versions,
-malformed messages, missing replies and nonzero shutdown are run errors.
+cursors and reads interleaved messages even while writing a request.
+It answers pings with the original integer or string ID, including
+pings buffered with the last reply before restart or shutdown. One
+request is outstanding at a time. Invalid content metadata or notification
+parameters, other server requests, unsupported versions, malformed messages,
+missing replies and nonzero shutdown are run errors.
 Server stderr is captured separately. A lost response can follow a
 committed write. Smokepod never retries the call.
 
@@ -189,9 +192,19 @@ committed write. Smokepod never retries the call.
 | Incoming messages per connection | 256, each up to 65,536 tokens and 32 nesting levels |
 | Discovery per connection | 32 pages and 512 tools |
 | Response selectors per call | 16 total across values, match and capture |
-| Pattern | 1 to 512 UTF-8 bytes |
+| Pattern | 1 to 512 UTF-8 bytes, expanded cost up to 2,048 per pattern and 32,768 per suite |
+| Pattern matching per call | 33,554,432 work units across assertions and captures |
 | Captures per case | 32, up to 128 KiB encoded per value |
 | Substitutions per call | 64, subject to the message limit |
+
+Smokepod estimates pattern size before compiling. Each Go regular
+expression syntax node costs one plus the number of runes it stores.
+Counted repeats multiply their subtree cost by the larger of the upper
+bound and the lower bound plus one. Excessive patterns fail suite
+validation. Matching costs the expanded size times the full input byte
+count plus one position. For captures, multiply again by one plus the
+number of groups. Exceeding the work limit stops the run without matching
+a shortened input.
 
 ## Planning from Go
 
@@ -298,7 +311,8 @@ retains partial evidence and fails the run.
 Workspace cleanup has two seconds per completed case. If a run stops
 early, all pending workspaces share the remaining cleanup allowance.
 This includes partially prepared workspaces if preflight fails. Cleanup
-checks the deadline between removals. On expiry it reports an error
+checks the deadline between removals. On Windows, Smokepod retries
+locked regular files within the same allowance. On expiry it reports an error
 and may leave temporary directories for manual removal. Local filesystem
 operations must return for cleanup to finish. Use operating-system quotas
 and an external deadline for untrusted workloads.
@@ -312,6 +326,10 @@ and an external deadline for untrusted workloads.
 | Observed streams and files combined | 64 MiB per run |
 | JSON report | 16 MiB including space reserved for errors |
 | Windows job | 32 active processes |
+
+The combined observation limit includes MCP stdout, stderr, immediate
+file checks and final file checks. An over-budget observation stops
+dependent steps and leaves partial evidence for the failed step.
 
 Unix uses a dedicated process group and checks for inheritable file
 descriptors. Keep other descriptors close-on-exec. Windows requires job

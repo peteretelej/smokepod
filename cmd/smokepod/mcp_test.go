@@ -41,7 +41,15 @@ func TestCLI_MCP(t *testing.T) {
 	}
 	write("drop", "0")
 	r = machineCheck(t, cli, 3, append(args, "--json")...)
-	if len(r.Results) != 0 || len(r.Errors) != 1 || r.Errors[0].Partial.MCP.Unrun != 2 || r.Errors[0].Partial.Files["report"].Bytes != 9 {
+	if len(r.Results) != 0 || len(r.Errors) != 1 || r.Errors[0].Partial.MCP.Unrun != 2 || r.Errors[0].Partial.Files["report"].Bytes != 9 || !strings.Contains(r.Errors[0].Message, "step 1 (2 unrun)") {
+		t.Fatal(r)
+	}
+	if out := runCheckCLI(t, cli, 3, args...); !strings.Contains(out, "step 1 (2 unrun)") {
+		t.Fatal(out)
+	}
+	write("restart", "9007199254740993")
+	r = machineCheck(t, cli, 3, append(args, "--json")...)
+	if len(r.Errors) != 1 || !strings.Contains(r.Errors[0].Message, "step 2 (2 unrun)") || len(r.Errors[0].Partial.MCP.Launches) != 2 {
 		t.Fatal(r)
 	}
 	write("", "null")

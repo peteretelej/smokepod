@@ -39,6 +39,18 @@ func main() {
 	restarted := err == nil
 	must(os.WriteFile(marker, nil, 0600))
 	in := bufio.NewReader(os.Stdin)
+	checkPong := func(id string) {
+		pong, err := in.ReadBytes('\n')
+		must(err)
+		var p struct {
+			JSONRPC    string
+			ID, Result json.RawMessage
+		}
+		must(json.Unmarshal(pong, &p))
+		if p.JSONRPC != "2.0" || string(p.ID) != id || string(p.Result) != "{}" {
+			os.Exit(98)
+		}
+	}
 	var initialized, listed bool
 	var previous json.RawMessage
 	for {
@@ -177,6 +189,26 @@ func main() {
 				fmt.Printf(`{"jsonrpc":"2.0","id":%s,"error":{"code":"-32002","message":"bad"}}`+"\n", req.ID)
 			case "badnotify":
 				fmt.Println(`{"jsonrpc":"2.0","method":"notifications/message","params":null}`)
+				reply(`{"content":[]}`)
+			case "emptylog":
+				fmt.Println(`{"jsonrpc":"2.0","method":"notifications/message","params":{}}`)
+				reply(`{"content":[]}`)
+			case "last-ping":
+				fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}
+{"jsonrpc":"2.0","method":"ping","id":42}
+`, req.ID)
+				checkPong("42")
+			case "pressure":
+				reply(`{"content":[]}`)
+				if len(req.Params.Arguments) == 2 {
+					fmt.Printf(`{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"%s"}}`+"\n", strings.Repeat("a", 512<<10))
+				}
+			case "large-ping":
+				for _, id := range []string{"9223372036854775808", `"9223372036854775808"`} {
+					fmt.Printf(`{"jsonrpc":"2.0","method":"ping","id":%s}`+"\n", id)
+					checkPong(id)
+				}
+				reply(`{"content":[]}`)
 			case "malformed":
 				fmt.Println(`{"bad":`)
 			case "partial":
@@ -190,6 +222,10 @@ func main() {
 				reply("{\"content\":[],\"key\":\"\xff\"}")
 			case "badcontent":
 				reply(`{"content":[{"type":"text","text":1}]}`)
+			case "badmeta":
+				reply(`{"content":[{"type":"text","text":"id","_meta":7}]}`)
+			case "badannotations":
+				reply(`{"content":[{"type":"text","text":"id","annotations":false}]}`)
 			case "oversized":
 				reply(fmt.Sprintf(`{"content":[],"x":"%s"}`, strings.Repeat("a", 1<<20)))
 			case "chatter":
@@ -205,16 +241,7 @@ func main() {
 				fmt.Println(`{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`)
 				for _, id := range []string{string(req.ID), `"from-server"`} {
 					fmt.Printf(`{"jsonrpc":"2.0","method":"ping","id":%s}`+"\n", id)
-					pong, err := in.ReadBytes('\n')
-					must(err)
-					var p struct {
-						JSONRPC    string
-						ID, Result json.RawMessage
-					}
-					must(json.Unmarshal(pong, &p))
-					if p.JSONRPC != "2.0" || string(p.ID) != id || string(p.Result) != "{}" {
-						os.Exit(98)
-					}
+					checkPong(id)
 				}
 				reply(fmt.Sprintf(`{"content":[{"type":"text","text":"id=abc id=def"}],"structuredContent":%s,"restarted":%t,"token":{"ref":"token"},"null":null}`, req.Params.Arguments, restarted))
 			}
