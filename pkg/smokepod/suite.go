@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -130,21 +131,36 @@ func ResolveSuite(path, platform, caseID string) (Inventory, error) {
 
 const legacySuiteHint = "for legacy .test, YAML, fixtures or manifests, pin your previous Smokepod version or port the cases to suite.json by hand"
 
+func suiteExcerpt(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	edge := (limit - len("...")) / 2
+	return strings.ToValidUTF8(s[:edge], "") + "..." + strings.ToValidUTF8(s[len(s)-edge:], "")
+}
+
+func suiteName(name string) string {
+	return suiteExcerpt(strconv.Quote(name), 130)
+}
+
+func suiteMemberError(ptr jsontext.Pointer, cause error) error {
+	return fmt.Errorf("at %s: %w %s", suiteName(string(ptr.Parent())), cause, suiteName(ptr.LastToken()))
+}
+
 func resolveSuite(path, platform, caseID string) (*resolvedSuite, error) {
 	s, err := loadSuite(path, platform, caseID)
 	if err != nil {
-		// Decoder errors can quote arbitrary member names and values.
-		return nil, fmt.Errorf("suite %.200q: %.768s", path, err)
+		return nil, fmt.Errorf("suite %s: %s", suiteName(path), suiteExcerpt(err.Error(), 768))
 	}
 	return s, nil
 }
 
 func loadSuite(path, platform, caseID string) (*resolvedSuite, error) {
 	if !suitePlatform(platform) {
-		return nil, fmt.Errorf("invalid platform %q", platform)
+		return nil, fmt.Errorf("invalid platform %s", suiteName(platform))
 	}
 	if caseID != "" && !suiteLabel.MatchString(caseID) {
-		return nil, fmt.Errorf("invalid case selector %q", caseID)
+		return nil, fmt.Errorf("invalid case selector %s", suiteName(caseID))
 	}
 	root, name, err := openSuite(path)
 	if err != nil {
@@ -153,11 +169,11 @@ func loadSuite(path, platform, caseID string) (*resolvedSuite, error) {
 	defer func() { _ = root.Close() }()
 	data, err := readSuiteFile(root, name, maxSuiteBytes)
 	if err != nil {
-		return nil, fmt.Errorf("%q: %w (%s)", name, err, legacySuiteHint)
+		return nil, fmt.Errorf("%s: %w (%s)", suiteName(name), err, legacySuiteHint)
 	}
 	doc, err := decodeSuite(data)
 	if err != nil {
-		return nil, fmt.Errorf("%q: %w (%s)", name, err, legacySuiteHint)
+		return nil, fmt.Errorf("%s: %w (%s)", suiteName(name), err, legacySuiteHint)
 	}
 
 	src := suiteSource{
@@ -169,7 +185,7 @@ func loadSuite(path, platform, caseID string) (*resolvedSuite, error) {
 	var s resolvedSuite
 	seen := make(map[string]bool)
 	for i, c := range doc.Cases {
-		label := fmt.Sprintf("cases[%d] (%.128q)", i, c.ID)
+		label := fmt.Sprintf("cases[%d] (%s)", i, suiteName(c.ID))
 		if err := c.validate(); err != nil {
 			return nil, fmt.Errorf("%s: %w", label, err)
 		}
@@ -215,13 +231,16 @@ func decodeSuite(data []byte) (suiteDocument, error) {
 			break
 		}
 		if err != nil {
+			if e, ok := err.(*jsontext.SyntacticError); ok && e.Err == jsontext.ErrDuplicateName {
+				return doc, suiteMemberError(e.JSONPointer, e.Err)
+			}
 			return doc, err
 		}
 		if t.Kind() == jsontext.KindNull {
-			return doc, fmt.Errorf("%q: null is invalid", dec.StackPointer())
+			return doc, fmt.Errorf("%s: null is invalid", suiteName(string(dec.StackPointer())))
 		}
 		if n > maxSuiteTokens || dec.StackDepth() > maxSuiteDepth {
-			return doc, fmt.Errorf("%q: suite exceeds token or nesting limit", dec.StackPointer())
+			return doc, fmt.Errorf("%s: suite exceeds token or nesting limit", suiteName(string(dec.StackPointer())))
 		}
 		if dec.StackDepth() >= 2 {
 			if k, size := dec.StackIndex(2); k == jsontext.KindBeginArray && size > maxSuiteCases {
@@ -230,6 +249,9 @@ func decodeSuite(data []byte) (suiteDocument, error) {
 		}
 	}
 	if err := json.Unmarshal(data, &doc, json.RejectUnknownMembers(true)); err != nil {
+		if e, ok := err.(*json.SemanticError); ok && e.Err == json.ErrUnknownName {
+			return doc, suiteMemberError(e.JSONPointer, e.Err)
+		}
 		return doc, err
 	}
 	if doc.Version != 1 {
@@ -257,7 +279,7 @@ func (c suiteCase) validate() error {
 	}
 	for i, p := range c.Platforms {
 		if !suitePlatform(p) || slices.Contains(c.Platforms[:i], p) {
-			return fmt.Errorf("platforms[%d]: invalid or duplicate platform %q", i, p)
+			return fmt.Errorf("platforms[%d]: invalid or duplicate platform %s", i, suiteName(p))
 		}
 	}
 	if c.Args == nil {
@@ -300,7 +322,7 @@ func (src *suiteSource) resolveCase(c suiteCase, platform string, selected bool)
 		}
 		data, err := src.bytes(c.Input[path], selected)
 		if err != nil {
-			return r, fmt.Errorf("input[%q]: %w", path, err)
+			return r, fmt.Errorf("input[%s]: %w", suiteName(path), err)
 		}
 		r.Input[path] = data
 		r.Expected[path] = data
@@ -318,7 +340,7 @@ func (src *suiteSource) resolveCase(c suiteCase, platform string, selected bool)
 		}
 		data, err := src.bytes(v, selected)
 		if err != nil {
-			return r, fmt.Errorf("expect.files[%q]: %w", path, err)
+			return r, fmt.Errorf("expect.files[%s]: %w", suiteName(path), err)
 		}
 		r.Expected[path] = data
 	}
@@ -350,12 +372,12 @@ func (src *suiteSource) bytes(v suiteValue, selected bool) ([]byte, error) {
 			var err error
 			data, err = readSuiteFile(src.root, v.file, min(src.remaining, maxReferenceBytes))
 			if err != nil {
-				return nil, fmt.Errorf("file %q: %w", v.file, err)
+				return nil, fmt.Errorf("file %s: %w", suiteName(v.file), err)
 			}
 			src.refs[v.file] = data
 		}
 		if int64(len(data)) > src.remaining {
-			return nil, fmt.Errorf("selected byte limit exceeded by file %q", v.file)
+			return nil, fmt.Errorf("selected byte limit exceeded by file %s", suiteName(v.file))
 		}
 	}
 	src.remaining -= int64(len(data))

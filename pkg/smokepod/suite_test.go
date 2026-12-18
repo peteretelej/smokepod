@@ -10,7 +10,9 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"unicode/utf8"
 )
 
 func suiteTemp(t *testing.T) string {
@@ -79,7 +81,6 @@ func TestSuiteStrictJSON(t *testing.T) {
 		"null disabled":                `"disabled":null`,
 		"null platforms":               `"platforms":null`,
 		"null file":                    `"expect":{"files":{"a":null}}`,
-		"unknown oversized field":      `"` + strings.Repeat("a", 4096) + `":true`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := suiteTemp(t)
@@ -88,6 +89,23 @@ func TestSuiteStrictJSON(t *testing.T) {
 			_, err := ResolveSuite(dir, "linux", "")
 			if err == nil || !strings.Contains(err.Error(), "suite") || len(err.Error()) > 1200 {
 				t.Fatalf("expected bounded suite error, got %v", err)
+			}
+		})
+	}
+	unknown := `"start` + strings.Repeat("a", 4096) + `end":true`
+	duplicate := `"start` + strings.Repeat("猫", 4096) + `end":true`
+	for kind, bad := range map[string]string{"unknown": unknown, "duplicate": duplicate + "," + duplicate} {
+		t.Run(kind+" oversized field", func(t *testing.T) {
+			dir := suiteTemp(t)
+			suiteWrite(t, dir, "suite.json", prefix+bad+suffix)
+			_, err := ResolveSuite(dir, "linux", "")
+			if err == nil || len(err.Error()) > 1200 || !utf8.ValidString(err.Error()) {
+				t.Fatalf("expected bounded error, got %v", err)
+			}
+			for _, want := range []string{"suite.json", "/cases/0", kind, "start", "end"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("missing %q in %v", want, err)
+				}
 			}
 		})
 	}
@@ -229,6 +247,26 @@ func TestSuiteUnsafePaths(t *testing.T) {
 	}
 }
 
+func TestSuiteExplicitPath(t *testing.T) {
+	dir := suiteTemp(t)
+	suiteWrite(t, dir, "suite.json", `{"version":1,"cases":[{"id":"x","args":[]}]}`)
+	child := filepath.Join(dir, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(child)
+	for _, path := range []string{"../suite.json", "./..", dir + "/./suite.json"} {
+		if _, err := ResolveSuite(path, "linux", ""); err != nil {
+			t.Errorf("resolving %q: %v", path, err)
+		}
+	}
+	for _, path := range []string{"../missing/../suite.json", filepath.FromSlash(dir + "/missing/./../suite.json")} {
+		if _, err := ResolveSuite(path, "linux", ""); err == nil {
+			t.Errorf("accepted path through a missing directory: %q", path)
+		}
+	}
+}
+
 func TestSuiteUnsafeReferences(t *testing.T) {
 	dir := suiteTemp(t)
 	file := suiteWrite(t, dir, "nested/data", "hello")
@@ -263,6 +301,7 @@ func TestSuiteUnsafeReferences(t *testing.T) {
 		bad(t, filepath.Join(dir, "alias.json"), "nested/data")
 		bad(t, filepath.Join(dir, "root"), "nested/data")
 		bad(t, filepath.Join(dir, "root", "suite.json"), "nested/data")
+		bad(t, dir+"/outside/../suite.json", "nested/data")
 	})
 	t.Run("hard link", func(t *testing.T) {
 		if err := os.Link(file, filepath.Join(dir, "alias")); err != nil {
@@ -281,6 +320,25 @@ func TestSuiteErrors(t *testing.T) {
 			!strings.Contains(err.Error(), "0") || !(strings.Contains(err.Error(), "stdour") ||
 			strings.Contains(err.Error(), "out") && strings.Contains(err.Error(), "missing")) {
 			t.Fatalf("missing location for %s: %v", bad, err)
+		}
+	}
+	long := strings.Repeat(strings.Repeat("a", 200)+"/", 4)
+	for field, fragment := range map[string]string{
+		"input":        `"input":{"workspace/` + long + `out":{"file":"missing"}}`,
+		"expect.files": `"expect":{"files":{"workspace/` + long + `out":{"file":"missing/` + long + `wanted"}}}`,
+	} {
+		suiteWrite(t, dir, "suite.json", `{"version":1,"cases":[{"id":"demo","args":[],`+fragment+`}]}`)
+		_, err := ResolveSuite(dir, "linux", "")
+		if err == nil || len(err.Error()) > 1200 {
+			t.Fatalf("expected bounded error, got %v", err)
+		}
+		for _, want := range []string{"cases[0]", "demo", field, "workspace/", "/out", "file", "missing", syscall.ENOENT.Error()} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("missing %q in %v", want, err)
+			}
+		}
+		if field == "expect.files" && !strings.Contains(err.Error(), "/wanted") {
+			t.Errorf("missing reference filename in %v", err)
 		}
 	}
 }

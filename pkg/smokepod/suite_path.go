@@ -14,12 +14,12 @@ type suitePaths map[string]string
 // between two otherwise disjoint paths, even on a case-sensitive host.
 func (paths suitePaths) add(path string) error {
 	if len(path) > 1024 || strings.Count(path, "/") >= 32 {
-		return fmt.Errorf("path %.128q exceeds length or depth limit", path)
+		return fmt.Errorf("path %s exceeds length or depth limit", suiteName(path))
 	}
 	var prefix string
 	for part := range strings.SplitSeq(path, "/") {
 		if !portableComponent(part) {
-			return fmt.Errorf("unsafe path %q", path)
+			return fmt.Errorf("unsafe path %s", suiteName(path))
 		}
 		prefix += part
 		key := strings.ToLower(prefix)
@@ -27,7 +27,7 @@ func (paths suitePaths) add(path string) error {
 			prefix += "/"
 		}
 		if other, ok := paths[key]; ok && other != prefix {
-			return fmt.Errorf("path %q conflicts with %q", path, other)
+			return fmt.Errorf("path %s conflicts with %s", suiteName(path), suiteName(other))
 		}
 		paths[key] = prefix
 	}
@@ -56,6 +56,20 @@ func portableComponent(name string) bool {
 func openSuite(path string) (*os.Root, string, error) {
 	if path == "" {
 		return nil, "", fmt.Errorf("provide a file or directory")
+	}
+	// Abs would erase a link or missing directory before Lstat sees it.
+	raw := strings.TrimPrefix(path, filepath.VolumeName(path))
+	named := false
+	for part := range strings.SplitSeq(filepath.ToSlash(raw), "/") {
+		switch part {
+		case "", ".":
+		case "..":
+			if named {
+				return nil, "", fmt.Errorf("suite path cannot backtrack over a named component")
+			}
+		default:
+			named = true
+		}
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -101,7 +115,9 @@ func suiteDirectory(parent *os.Root, name string, before os.FileInfo) (*os.Root,
 	if !before.IsDir() || suiteLink(before) {
 		return nil, fmt.Errorf("%q must be a directory without links", name)
 	}
-	child, err := parent.OpenRoot(name)
+	// Keep the literal /. so Unix opens name as an intermediate directory
+	// with O_DIRECTORY, even if a FIFO has replaced it since Lstat.
+	child, err := parent.OpenRoot(name + "/.")
 	if err != nil {
 		return nil, err
 	}

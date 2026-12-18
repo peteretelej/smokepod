@@ -75,6 +75,9 @@ for _, c := range inventory.Cases {
 
 Import `github.com/peteretelej/smokepod/pkg/smokepod`. Pass an explicit
 local file or a directory containing `suite.json`. No directory search runs.
+Leading parent steps such as `../suite.json` are allowed. A `..` after a
+named component, as in `link/../suite.json`, fails because cleaning the
+path could hide a link or a missing directory.
 Use an empty third argument to select every enabled case on the named
 platform, in document order. A nonempty selector matches one exact ID.
 An unknown, disabled or ineligible case, invalid platform or empty selection
