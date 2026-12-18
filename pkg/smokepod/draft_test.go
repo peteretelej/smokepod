@@ -2,6 +2,8 @@ package smokepod
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func draftRun(t *testing.T, opts DraftOptions) (Report, error) {
@@ -102,6 +105,93 @@ func TestDraftSharedReferences(t *testing.T) {
 	}
 }
 
+func TestDraftEncodingLimits(t *testing.T) {
+	for _, limit := range []string{"bytes", "tokens"} {
+		t.Run(limit, func(t *testing.T) {
+			var members []string
+			count := 1024
+			prefix := strings.Repeat(strings.Repeat("d", 250)+"/", 3) + strings.Repeat("f", 247)
+			if limit == "tokens" {
+				count, prefix = 6600, "f"
+			}
+			for i := range count {
+				value := `{"file":"x"}`
+				if limit == "tokens" && i >= 512 {
+					value = `"01234567890123456789"`
+				}
+				members = append(members, fmt.Sprintf(`"%s%04d":%s`, prefix, i, value))
+			}
+			input := strings.Join(members, ",")
+			files := ""
+			if limit == "tokens" {
+				files = input
+			}
+			source := checkSuite(t, `{"id":"case","args":[],"stdin":"","input":{`+input+`},"expect":{"exit":0,"stdout":{"file":"x"},"stderr":"","files":{`+files+`}}}`)
+			suiteWrite(t, source, "x", strings.Repeat("x", 1024))
+			before, err := resolveSuite(source, runtime.GOOS, "case")
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(suiteTemp(t), "copy")
+			parent, name, err := draftParent(t.Context(), out, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = parent.Close() }()
+			exit := 0
+			got := capture{exit: &exit, stdout: []byte{0, 255}}
+			if err := saveDraft(t.Context(), parent, name, before.Cases[0], got); err != nil {
+				t.Fatal(err)
+			}
+			after, err := resolveSuite(out, runtime.GOOS, "case")
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, b := before.Cases[0], after.Cases[0]
+			if !reflect.DeepEqual(a.Input, b.Input) || !reflect.DeepEqual(a.Files, b.Files) ||
+				!reflect.DeepEqual(a.Expected, b.Expected) || !bytes.Equal(b.Stdout, got.stdout) {
+				t.Fatal("did not preserve inputs, file requirements and the new output")
+			}
+		})
+	}
+}
+
+func TestDraftLargerStream(t *testing.T) {
+	input := strings.Repeat("a", maxSuiteBytes-len(`{"version":1,"cases":[{"id":"case","args":["binary"],"input":{"data":""}}]}`))
+	source := checkSuite(t, `{"id":"case","args":["binary"],"input":{"data":"`+input+`"}}`)
+	opts := DraftOptions{Target: checkTarget(t, ""), Out: filepath.Join(suiteTemp(t), "copy"), Suite: source, Case: "case"}
+	if _, err := draftRun(t, opts); err != nil {
+		t.Fatal(err)
+	}
+	got, err := resolveSuite(opts.Out, runtime.GOOS, opts.Case)
+	if err != nil || string(got.Cases[0].Input["data"]) != input || !checked(t, opts.Target, opts.Out).Passed() {
+		t.Fatalf("failed to preserve bytes: %v", err)
+	}
+}
+
+func TestDraftCanceled(t *testing.T) {
+	root := suiteTemp(t)
+	started := filepath.Join(root, "started")
+	opts := DraftOptions{Target: checkTarget(t, ""), Out: filepath.Join(root, "proposal"), Case: "case", Args: []string{"marker", started}}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Time{})
+	defer stop()
+	for _, ctx := range []context.Context{canceled, expired} {
+		r, err := Draft(ctx, opts)
+		var usage *UsageError
+		if !errors.Is(err, ctx.Err()) || errors.As(err, &usage) || len(r.Errors) != 1 || r.Errors[0].Stage != "run" ||
+			len(r.Cases) != 1 || r.Cases[0].ID != opts.Case || r.PlanDigest == "" || len(r.Results) != 0 {
+			t.Errorf("canceled draft: %+v, %v", r, err)
+		}
+		for _, path := range []string{started, opts.Out} {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("expected no %q, got %v", path, err)
+			}
+		}
+	}
+}
+
 func TestDraftPublication(t *testing.T) {
 	root := suiteTemp(t)
 	target := checkTarget(t, "")
@@ -121,6 +211,19 @@ func TestDraftPublication(t *testing.T) {
 		r, err := draftRun(t, opts)
 		if _, statErr := os.Stat(started); err == nil || len(r.Results) != 0 || !os.IsNotExist(statErr) {
 			t.Errorf("accepted draft under %s", store)
+		}
+		sibling := filepath.Join(root, "ordinary-"+marker+"-store")
+		if err := os.MkdirAll(filepath.Join(sibling, marker), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(sibling, "sub"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		opts.Out, opts.Args = filepath.Join(sibling, "sub", "proposed"), []string{}
+		if _, err := draftRun(t, opts); err != nil {
+			t.Errorf("sibling directory %q: %v", marker, err)
+		} else if _, err := ResolveSuite(opts.Out, runtime.GOOS, opts.Case); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if _, err := draftRun(t, DraftOptions{Target: target, Args: []string{}, Out: filepath.Join(root, "sibling"), Case: "case"}); err != nil {

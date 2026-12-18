@@ -11,7 +11,7 @@ searches PATH or tries another extension. Omit `--case` to run every
 enabled case for this platform. Empty and repeated selectors are invalid.
 An empty selector produces no rerun suggestion. An ID such as `--json`
 can be selected with `--case --json`. Add a separate `--json` flag to
-request machine output.
+request machine output, including for help and flag errors.
 
 Try the [working example](../../examples/check/) to see how a correct
 error message can accompany data loss. The [Go library](../library.md)
@@ -260,12 +260,15 @@ reuses the selected case and compares against its existing expectations,
 including referenced bytes. Choose a fresh directory under an existing
 parent outside your suite, targets and legacy stores. Smokepod inspects
 each ancestor for suite and legacy markers, including `.test` and
-`.fixture.json` files. If it cannot inspect an ancestor, drafting stops
-before the target runs.
+`.fixture.json` files. An ordinary sibling directory with one of those
+suffixes is allowed. If Smokepod cannot inspect an ancestor, drafting
+stops before the target runs. Canceling this scan is a run error (exit 3).
 
 Each invocation creates a single editable `suite.json` and any necessary
-byte files. When the formatted document exceeds 1 MiB, Smokepod tries
-compact JSON and shares external files for identical byte values.
+byte files. If the formatted document exceeds the byte or token limit,
+Smokepod tries compact JSON with the original inline values and short
+file references. It can omit defaults and move more bytes into shared
+files to make room for changed output. Both suite limits still apply.
 Smokepod validates the complete proposal and refuses to overwrite an
 existing destination. An exit outside 0 through 255 cannot be recorded.
 

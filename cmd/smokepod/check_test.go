@@ -136,6 +136,24 @@ func TestCLI_Check(t *testing.T) {
 	}
 }
 
+func TestCLI_CheckEarlyJSON(t *testing.T) {
+	cli := buildCheckCLI(t, ".", "")
+	for _, flags := range [][]string{
+		{"check", "--case", "-json"}, {"check", "--case=-json"},
+		{"check", "-case", "--json"}, {"check", "--case=--json"},
+		{"check", "--target", "--json"}, {"draft", "--out", "--json"},
+	} {
+		if help := runCheckCLI(t, cli, 0, append(flags, "--help")...); !strings.Contains(help, "--case") {
+			t.Errorf("missing help for %q: %s", flags, help)
+		}
+		if out := runCheckCLI(t, cli, 2, append(flags, "--unknown")...); !strings.Contains(out, "configuration error") {
+			t.Errorf("missing human error for %q: %s", flags, out)
+		}
+		machineCheck(t, cli, 2, append(flags, "--help", "--json")...)
+		machineCheck(t, cli, 2, append(flags, "--unknown", "-json")...)
+	}
+}
+
 func TestCLI_Draft(t *testing.T) {
 	cli := buildCheckCLI(t, ".", "")
 	target := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "")

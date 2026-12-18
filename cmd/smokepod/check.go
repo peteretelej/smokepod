@@ -85,14 +85,6 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 			args = args[:i]
 		}
 	}
-	x.machine = slices.ContainsFunc(args[2:], func(s string) bool {
-		name, value, _ := strings.Cut(s, "=")
-		if name != "--json" && name != "-json" {
-			return false
-		}
-		enabled, err := strconv.ParseBool(value)
-		return err != nil || enabled
-	})
 	var help bytes.Buffer
 	root.Writer = &help
 	root.ErrWriter = &help
@@ -107,6 +99,8 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 	}
 	code := exitSuccess
 	if x.report.Version == 0 {
+		cmd := root.Command(args[1])
+		x.machine = cmd.Bool("json") || earlyJSON(cmd, args[2:])
 		if err == nil && !x.machine && help.Len() != 0 {
 			return writeCheck(help.Bytes(), exitSuccess)
 		}
@@ -133,6 +127,30 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 		return writeCheck(append(data, '\n'), code)
 	}
 	return writeCheck([]byte(x.render(args[1])), code)
+}
+
+// A parse error can stop urfave before a later JSON flag. Skip values
+// consumed by string flags, even if the value looks like another flag.
+func earlyJSON(cmd *cli.Command, args []string) bool {
+	for i := 0; i < len(args); i++ {
+		arg, flag := strings.CutPrefix(strings.TrimSpace(args[i]), "-")
+		if !flag {
+			continue
+		}
+		if arg == "-" {
+			break
+		}
+		name, value, assigned := strings.Cut(strings.TrimPrefix(arg, "-"), "=")
+		if name == "json" {
+			enabled, err := strconv.ParseBool(value)
+			if err != nil || enabled {
+				return true
+			}
+		} else if _, ok := cmd.Value(name).(string); ok && !assigned {
+			i++
+		}
+	}
+	return false
 }
 
 func writeCheck(data []byte, code int) int {
