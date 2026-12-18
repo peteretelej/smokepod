@@ -252,10 +252,8 @@ func (r CheckResult) consistent(c resolvedCase, target string) bool {
 			diffMatches(diffs, "stdout", evidence("bytes", c.Stdout), *r.Stdout) &&
 			diffMatches(diffs, "stderr", evidence("bytes", c.Stderr), *r.Stderr) && len(diffs) == 0
 	}
-	for _, launch := range r.MCP.Launches {
-		if !staged(launch.Path) || launch.Path != r.MCP.Launches[0].Path {
-			return false
-		}
+	if !staged(r.MCP.Launches[0].Path) {
+		return false
 	}
 	for i, step := range r.MCP.Steps {
 		spec := c.sequence[i]
@@ -272,14 +270,28 @@ func (r CheckResult) consistent(c resolvedCase, target string) bool {
 			return false
 		}
 	}
-	// A reply mismatch stops the session at this call. Raw replies are not
-	// replayable from previews, so check their identity and evidence shape.
+	// Earlier calls must have passed. The last call can differ even when
+	// the only other differences were observed after shutdown.
 	last := len(r.MCP.Steps)
 	prefix := fmt.Sprintf("steps/%d/", last)
 	spec := c.sequence[last-1]
+	launch := r.MCP.Launches[len(r.MCP.Launches)-1]
+	x := launch.Exchanges[len(launch.Exchanges)-1]
+	field, expected, actual := x.replyComparison(c.Steps[last-1])
+	want, err := json.Marshal(expected, json.Deterministic(true))
+	if err != nil {
+		return false
+	}
+	got, err := json.Marshal(actual, json.Deterministic(true))
+	if err != nil || !diffMatches(diffs, prefix+field, evidence("json", want), evidence("json", got)) {
+		return false
+	}
+	if field != "isError" {
+		return len(diffs) == 0 && len(r.MCP.Steps[last-1].Captures) == 0
+	}
 	for field, d := range diffs {
 		suffix, ok := strings.CutPrefix(field, prefix)
-		if !ok || spec.Call == nil || !validReplyDifference(spec, suffix, d) {
+		if !ok || !validReplyDifference(spec, suffix, d) {
 			return false
 		}
 	}
@@ -310,10 +322,15 @@ func diffsMatchFiles(diffs map[string]Difference, prefix string, files map[strin
 
 func validReplyDifference(spec suiteStep, field string, d Difference) bool {
 	if name, ok := strings.CutPrefix(field, "capture/"); ok {
-		_, declared := spec.Capture[name]
+		capture, declared := spec.Capture[name]
+		if !declared || d.Expected != capture.sourceEvidence() || d.Actual != (Evidence{Kind: d.Actual.Kind}) {
+			return false
+		}
 		switch d.Actual.Kind {
-		case "missing", "null", "non-string", "unmatched", "ambiguous", "empty group":
-			return declared && d.Expected.hasJSON(maxSuiteBytes) && d.Actual == (Evidence{Kind: d.Actual.Kind})
+		case "missing", "null":
+			return true
+		case "non-string", "unmatched", "ambiguous", "empty group":
+			return capture.pattern != nil
 		}
 		return false
 	}
@@ -324,14 +341,11 @@ func validReplyDifference(spec suiteStep, field string, d Difference) bool {
 		pattern, declared := spec.Expect.Match[jsontext.Pointer(key)]
 		return declared && d.Expected == evidence("pattern", []byte(pattern))
 	}
-	if !d.Expected.hasJSON(maxSuiteBytes) {
+	key, ok := strings.CutPrefix(field, "values")
+	value, declared := spec.Expect.Values[jsontext.Pointer(key)]
+	if !ok || !declared {
 		return false
 	}
-	switch field {
-	case "reply", "errorCode", "isError":
-		return true
-	}
-	key, ok := strings.CutPrefix(field, "values")
-	_, declared := spec.Expect.Values[jsontext.Pointer(key)]
-	return ok && declared
+	want, err := json.Marshal(value, json.Deterministic(true))
+	return err == nil && d.Expected == evidence("json", want)
 }

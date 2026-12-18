@@ -307,6 +307,9 @@ and trailing newlines. An empty regular file, missing file, directory
 and special file are distinct. Only confirmed absence satisfies
 `{"absent":true}`. Unreadable files, unsafe parents, links and unverifiable
 observations are run errors. Unlisted additions are ignored.
+After a direct command stops, the checker can inspect several files
+through one open parent directory. It rechecks each shared directory's
+identity before closing it. A replacement invalidates the run.
 
 The run has a two-minute deadline. Each case gets up to ten seconds
 within it. Process teardown, pipe drain and final file inspection each
@@ -439,6 +442,13 @@ each platform and checks the inventory, reference bytes, selected
 variants, launch evidence, required observations and result consistency.
 Keep the original file encodings and line endings. Changing an expected
 file after the run invalidates that evidence.
+
+Each case needs its own staged executable path. A restart reuses the
+path within that session. The observed exit must fit the reporting
+platform, even on a mismatch. For MCP, the collector checks complete
+request and reply previews against their exchange and checks differences
+against the selected step. It rejects later steps after a failed
+checkpoint. Truncated previews cannot establish the omitted bytes.
 
 The expected document is limited to 1 MiB and 32 requests. Supply
 1 to 32 regular report files of at most 16 MiB each, 64 MiB combined.

@@ -111,6 +111,22 @@ func TestCheckFileProtection(t *testing.T) {
 	}
 }
 
+func TestCheckSharedParent(t *testing.T) {
+	target := checkTarget(t, "")
+	const files = `"expect":{"files":{"report/a":{"absent":true},"report/b":{"absent":true}}}`
+	dir := checkSuite(t, `{"id":"missing","args":[],`+files+`},
+		{"id":"changed","args":[],"input":{"data/sub/a":"a","data/sub/b":"b"},"expect":{"files":{"data/sub/b":"other"}}}`)
+	r := checked(t, target, dir)
+	if r.Results[0].Status != "pass" || !slices.Equal(fields(r.Results[1]), []string{"files/data/sub/b"}) {
+		t.Fatal(r)
+	}
+	dir = checkSuite(t, `{"id":"blocked","args":["empty"],`+files+`}`)
+	r, err := checkRun(t, t.Context(), CheckOptions{Suite: dir, Target: target})
+	if err == nil || len(r.Results) != 0 || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("treated a regular file as a missing parent: %+v, %v", r, err)
+	}
+}
+
 func TestCheckBytesAndEnvironment(t *testing.T) {
 	target := checkTarget(t, "")
 	ignore := checkTarget(t, "ignore")

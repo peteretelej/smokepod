@@ -370,6 +370,34 @@ func (w *workspace) environment() []string {
 	return env
 }
 
+// Keep each verified parent open for a group of files after the command
+// has stopped. Confirm it still names the same directory on the way out.
+func inspectParent(root *os.Root, dir string, inspect func(*os.Root, string)) error {
+	if dir == "" {
+		inspect(root, "")
+		return nil
+	}
+	name, rest, _ := strings.Cut(dir, "/")
+	before, err := root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		inspect(root, dir)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	child, err := suiteDirectory(root, name, before)
+	if err != nil {
+		return err
+	}
+	err = inspectParent(child, rest, inspect)
+	after, statErr := root.Lstat(name)
+	if statErr != nil || suiteLink(after) || !os.SameFile(before, after) {
+		err = errors.Join(err, fmt.Errorf("directory %q changed during inspection", name))
+	}
+	return errors.Join(err, child.Close())
+}
+
 func observeFile(root *os.Root, path string, limit int64) (string, []byte, error) {
 	name, rest, more := strings.Cut(path, "/")
 	before, err := root.Lstat(name)

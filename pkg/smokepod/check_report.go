@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -96,13 +97,15 @@ func InvalidCheck(err error) Report {
 	return r
 }
 
+const previewBytes = 128
+
 func evidence(kind string, data []byte) Evidence {
 	e := Evidence{Kind: kind}
 	if kind == "file" || kind == "bytes" || kind == "json" || kind == "pattern" {
 		e.Bytes = len(data)
 		e.SHA256 = digest(data)
-		e.Preview = strconv.QuoteToASCII(string(data[:min(128, len(data))]))
-		if len(data) > 128 {
+		e.Preview = strconv.QuoteToASCII(string(data[:min(previewBytes, len(data))]))
+		if len(data) > previewBytes {
 			e.Preview += "..."
 		}
 	}
@@ -123,7 +126,7 @@ func (e *Evidence) hasBytes(kind string) bool {
 		return false
 	}
 	preview := e.Preview
-	if e.Bytes > 128 {
+	if e.Bytes > previewBytes {
 		var truncated bool
 		preview, truncated = strings.CutSuffix(preview, "...")
 		if !truncated {
@@ -131,11 +134,62 @@ func (e *Evidence) hasBytes(kind string) bool {
 		}
 	}
 	raw, err := strconv.Unquote(preview)
-	return err == nil && len(raw) == min(e.Bytes, 128) && strconv.QuoteToASCII(raw) == preview && (e.Bytes > 128 || digest([]byte(raw)) == e.SHA256)
+	return err == nil && len(raw) == min(e.Bytes, previewBytes) && strconv.QuoteToASCII(raw) == preview && (e.Bytes > previewBytes || digest([]byte(raw)) == e.SHA256)
 }
 
 func (e *Evidence) hasJSON(limit int) bool {
 	return e.hasBytes("json") && e.Bytes > 0 && e.Bytes <= limit
+}
+
+// Only complete previews can go back through the wire decoder.
+func (x MCPExchange) validFrames() bool {
+	if !x.Request.hasJSON(maxFrame) || !x.Reply.hasJSON(maxFrame) {
+		return false
+	}
+	if x.Request.Bytes <= previewBytes {
+		raw, err := strconv.Unquote(x.Request.Preview)
+		if err != nil {
+			return false
+		}
+		msg, err := decodeFrame([]byte(raw))
+		id, ok := rpcInteger(msg["id"])
+		params, object := msg["params"].(map[string]any)
+		_, result := msg["result"]
+		_, failure := msg["error"]
+		if err != nil || !ok || id != x.ID || msg["method"] != x.Method || !object || result || failure {
+			return false
+		}
+		if x.Method == "tools/call" {
+			if _, ok := params["arguments"].(map[string]any); !ok || params["name"] != x.Tool {
+				return false
+			}
+		}
+	}
+	if x.Reply.Bytes > previewBytes {
+		return true
+	}
+	raw, err := strconv.Unquote(x.Reply.Preview)
+	if err != nil {
+		return false
+	}
+	msg, err := decodeFrame([]byte(raw))
+	if _, method := msg["method"]; err != nil || method {
+		return false
+	}
+	reply := MCPExchange{Method: x.Method, ID: x.ID}
+	_, err = reply.acceptReply(msg, []byte(raw))
+	return err == nil && reply.Kind == x.Kind && (reply.ErrorCode == nil || x.ErrorCode != nil && *reply.ErrorCode == *x.ErrorCode)
+}
+
+func (r Report) validExit(code int, status string) bool {
+	if r.OS != "windows" || status == "pass" {
+		return code >= 0 && code <= 255
+	}
+	// The Windows runner converts the unsigned process status to a native int.
+	if r.Arch == "386" {
+		return code >= math.MinInt32 && code <= math.MaxInt32
+	}
+	return code >= 0 && int64(code) <= math.MaxUint32
 }
 
 func (r Report) complete() error {
@@ -146,6 +200,7 @@ func (r Report) complete() error {
 		return fmt.Errorf("incomplete selection")
 	}
 	seen := make(map[CaseKey]bool)
+	staged := make(map[string]bool)
 	for i, c := range r.Cases {
 		result := r.Results[i]
 		if c.Platform != r.OS || c.ID == "" || seen[c.key()] || c.key() != result.CaseKey {
@@ -155,16 +210,26 @@ func (r Report) complete() error {
 		if c.Files == nil || result.Files == nil || len(result.Files) != len(c.Files) || result.Differences == nil {
 			return fmt.Errorf("incomplete observation for %q", c.ID)
 		}
+		launch := result.Launch
 		if len(c.Steps) > 0 {
 			if !result.completeSession(c, r.Target) {
 				return fmt.Errorf("incomplete MCP session for %q", c.ID)
 			}
-		} else if result.MCP != nil || result.Launch == nil || result.Launch.PID <= 0 || result.Launch.Path == "" || result.Launch.SHA256 != r.Target.SHA256 ||
+			launch = &result.MCP.Launches[0].Launch
+		} else if result.MCP != nil || launch == nil || launch.PID <= 0 || launch.Path == "" || launch.SHA256 != r.Target.SHA256 ||
 			result.Exit == nil || result.Signal != "" || !result.Stdout.hasBytes("bytes") || !result.Stderr.hasBytes("bytes") {
 			return fmt.Errorf("incomplete command observation for %q", c.ID)
-		} else if result.Status == "pass" && (*result.Exit < 0 || *result.Exit > 255) {
+		} else if !r.validExit(*result.Exit, result.Status) {
 			return fmt.Errorf("inconsistent exit for %q", c.ID)
 		}
+		name := launch.Path
+		if r.OS == "windows" {
+			name = strings.ToUpper(strings.ReplaceAll(name, "\\", "/"))
+		}
+		if staged[name] {
+			return fmt.Errorf("reused staged executable for %q", c.ID)
+		}
+		staged[name] = true
 		for path, req := range c.Files {
 			got := result.Files[path]
 			if !got.hasBytes("file") && got.Kind != "absent" && got.Kind != "directory" && got.Kind != "special" {
@@ -200,15 +265,23 @@ func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool
 		r.Launch != nil || r.Exit != nil || r.Signal != "" || r.Stdout != nil || r.Stderr != nil {
 		return false
 	}
-	if m.Unrun != 0 {
-		prefix := fmt.Sprintf("steps/%d/", len(m.Steps))
-		if !slices.ContainsFunc(r.Differences, func(d Difference) bool { return strings.HasPrefix(d.Field, prefix) }) {
+	prefix := fmt.Sprintf("steps/%d/", len(m.Steps))
+	stopped := false
+	for _, d := range r.Differences {
+		if !strings.HasPrefix(d.Field, "steps/") {
+			continue
+		}
+		if !strings.HasPrefix(d.Field, prefix) || m.Steps[len(m.Steps)-1].Kind != "call" {
 			return false
 		}
+		stopped = true
+	}
+	if m.Unrun != 0 && !stopped {
+		return false
 	}
 	step := 0
 	for i, launch := range m.Launches {
-		if launch.PID <= 0 || launch.Path == "" || launch.SHA256 != target.SHA256 || launch.Exit == nil || *launch.Exit != 0 || launch.Signal != "" ||
+		if launch.PID <= 0 || launch.Path == "" || launch.Path != m.Launches[0].Path || launch.SHA256 != target.SHA256 || launch.Exit == nil || *launch.Exit != 0 || launch.Signal != "" ||
 			launch.Pings < 0 || launch.Notifications < 0 || launch.Pings > maxFrames || launch.Notifications > maxFrames ||
 			len(launch.Tools) > maxTools || !slices.IsSorted(launch.Tools) ||
 			!launch.Stderr.hasBytes("bytes") || launch.Protocol != mcpVersion || launch.Server == "" || launch.Version == "" ||
@@ -229,7 +302,7 @@ func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool
 		}
 		ids := map[int64]bool{}
 		for j, x := range launch.Exchanges {
-			if ids[x.ID] || x.ID < 0 || x.ID >= 1<<53 || !x.Request.hasJSON(maxFrame) || !x.Reply.hasJSON(maxFrame) ||
+			if ids[x.ID] || x.ID < 0 || x.ID >= 1<<53 || !x.validFrames() ||
 				(x.Kind == "error") != (x.ErrorCode != nil) || j < pageEnd && (x.Kind != "result" || x.Tool != "") {
 				return false
 			}

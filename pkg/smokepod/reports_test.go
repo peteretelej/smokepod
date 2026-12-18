@@ -74,6 +74,36 @@ func TestReports(t *testing.T) {
 	if s, err := validate(mixed, second, first); err != nil || s.Passed() || s.Reports[0].Results[1].Status != "fail" || s.Reports[0].Results[1].Variant != "native" {
 		t.Fatal(s, err)
 	}
+	t.Run("shared Windows workspace", func(t *testing.T) {
+		launch := windows.Results[1].Launch
+		saved := *launch
+		defer func() { *launch = saved }()
+		launch.PID = windows.Results[0].Launch.PID
+		check := func() error {
+			_, err := validate(mixed, first, suiteWrite(t, store, "changed.json", reportJSON(t, windows)))
+			return err
+		}
+		if err := check(); err != nil {
+			t.Fatal("PID reuse", err)
+		}
+		launch.Path = "c:/TEMP/smokepod-SHARED/bin/app.exe"
+		if check() == nil {
+			t.Fatal("accepted the same staged executable for two cases")
+		}
+	})
+	t.Run("Linux exit range", func(t *testing.T) {
+		result := &linux.Results[0]
+		saved := *result
+		defer func() { *result = saved }()
+		for _, code := range []int{1, 513} {
+			result.Exit, result.Status = &code, "fail"
+			result.Differences = []Difference{{"exit", Evidence{Kind: "exit", Preview: "0"}, Evidence{Kind: "exit", Preview: fmt.Sprint(code)}}}
+			s, err := validate(single, suiteWrite(t, store, "exit.json", reportJSON(t, linux)))
+			if (err != nil) != (code == 513) || s.Passed() || len(s.Reports) != 1 || *s.Reports[0].Results[0].Exit != code {
+				t.Fatal(code, s, err)
+			}
+		}
+	})
 	filtered := platform("linux", "shared")
 	exp := strings.Replace(single, `"os":`, `"case":"shared","os":`, 1)
 	filterPath := suiteWrite(t, store, "one.json", reportJSON(t, filtered))
@@ -164,13 +194,37 @@ func TestReportsMCP(t *testing.T) {
 			t.Fatal(s, err)
 		}
 		m := r.Results[0].MCP
+		reject := func(name string) {
+			t.Helper()
+			if s, err := check(); err == nil || s.Passed() || len(s.Reports) != 1 || len(s.Reports[0].Results) != 1 {
+				t.Errorf("%s: expected invalid evidence with retained result, got %v", name, err)
+			}
+		}
 		if mismatch {
 			if m.Unrun != 2 {
 				t.Fatal(m)
 			}
+			d := &r.Results[0].Differences[0]
+			d.Expected, d.Actual = d.Actual, d.Expected
+			reject("reversed expectation")
+			d.Expected, d.Actual = d.Actual, d.Expected
+			d.Field = "steps/1/errorCode"
+			reject("spurious protocol error")
 			r.Results[0].Status = "pass"
 			r.Results[0].Differences = nil
 		} else {
+			launch := m.Launches[0]
+			list := &launch.Exchanges[1]
+			call := &launch.Exchanges[3]
+			if list.Request.Bytes > 128 || call.Reply.Bytes <= 128 {
+				t.Fatal("need a complete list request and truncated call reply")
+			}
+			list.ID ^= 1
+			reject("altered request ID")
+			list.ID ^= 1
+			list.Reply, launch.Initialized = launch.Initialized, list.Reply
+			reject("notification as reply")
+			list.Reply, launch.Initialized = launch.Initialized, list.Reply
 			m.Launches = m.Launches[:1]
 		}
 		if s, err := check(); err == nil || s.Passed() {

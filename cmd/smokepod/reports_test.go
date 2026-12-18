@@ -60,3 +60,83 @@ func TestCLI_Reports(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestCLI_ReportsIntegrity(t *testing.T) {
+	exe := buildCheckCLI(t, ".", "")
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	suite := filepath.Join(dir, "suite.json")
+	expected := filepath.Join(dir, "expected.json")
+	path := filepath.Join(dir, "report.json")
+	write := func(t *testing.T, name, data string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(t *testing.T, target, cases string, code int) smokepod.Report {
+		t.Helper()
+		write(t, suite, `{"version":1,"cases":[`+cases+`]}`)
+		r := machineCheck(t, exe, code, "check", "--suite", suite, "--target", target, "--json")
+		write(t, expected, fmt.Sprintf(`{"version":1,"runs":[{"os":%q,"arch":%q,"sha256":%q}]}`, r.OS, r.Arch, r.Target.SHA256))
+		return r
+	}
+	collect := func(t *testing.T, r smokepod.Report, code int) {
+		t.Helper()
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, path, string(data))
+		out := runCheckCLI(t, exe, code, "reports", "--suite", suite, "--expected", expected, "--report", path, "--json")
+		var set smokepod.ReportSet
+		if err := json.Unmarshal([]byte(out), &set); err != nil || len(set.Reports) != 1 || len(set.Reports[0].Results) != len(r.Results) || (len(set.Errors) != 0) != (code == 3) {
+			t.Fatalf("lost report: %v, %s", err, out)
+		}
+	}
+	t.Run("reused launch", func(t *testing.T) {
+		target := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "")
+		r := check(t, target, `{"id":"first","args":[]},{"id":"second","args":[]}`, 0)
+		collect(t, r, 0)
+		r.Results[1].Launch = r.Results[0].Launch
+		collect(t, r, 3)
+	})
+	peer := buildCheckCLI(t, "../../pkg/smokepod/testdata/mcp", "")
+	t.Run("protocol error", func(t *testing.T) {
+		r := check(t, peer, `{"id":"rpc","input":{"mode":"rpc","report":""},"steps":[
+			{"call":"echo","arguments":{},"expect":{"errorCode":-1}}]}`, 1)
+		collect(t, r, 1)
+		x := &r.Results[0].MCP.Launches[0].Exchanges[3]
+		if x.Reply.Bytes > 128 || x.ErrorCode == nil || *x.ErrorCode != -32002 {
+			t.Fatal("need a complete protocol error")
+		}
+		d := &r.Results[0].Differences[0]
+		actual := d.Actual
+		d.Actual = smokepod.Evidence{Kind: "missing"}
+		collect(t, r, 3)
+		d.Actual = actual
+		x.Reply = r.Results[0].MCP.Launches[0].Initialized
+		collect(t, r, 3)
+	})
+	t.Run("checkpoint", func(t *testing.T) {
+		const session = `{"id":"session","input":{"report":""},"steps":[
+			{"call":"echo","arguments":{},"expect":{"files":{"report":""}}},
+			{"call":"echo","arguments":{},"expect":{}}]}`
+		r := check(t, peer, session, 0)
+		collect(t, r, 0)
+		result := &r.Results[0]
+		files := result.MCP.Steps[0].Files
+		want := files["report"]
+		files["report"] = smokepod.Evidence{Kind: "absent"}
+		result.Status = "fail"
+		result.Differences = []smokepod.Difference{{Field: "steps/1/files/report", Expected: want, Actual: files["report"]}}
+		collect(t, r, 3)
+		stopped := check(t, peer, strings.Replace(session, `"input":{"report":""}`, `"input":{"report":"kept"}`, 1), 1)
+		if stopped.Results[0].MCP.Unrun != 1 || stopped.Results[0].Files["report"].Bytes != 4 {
+			t.Fatal("missing stopped step or final files")
+		}
+		collect(t, stopped, 1)
+	})
+}

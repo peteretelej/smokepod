@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path"
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -170,23 +173,55 @@ func (result *CheckResult) finalFiles(ctx context.Context, w *workspace, c resol
 
 func (result *CheckResult) checkFiles(w *workspace, deadline time.Time, remaining *int64, prefix string, files map[string]FileRequirement, expected map[string][]byte, out map[string]Evidence) error {
 	var err error
-	for _, path := range slices.Sorted(maps.Keys(files)) {
+	inspect := func(root *os.Root, name, path string) error {
 		if !time.Now().Before(deadline) {
-			return errors.Join(err, context.DeadlineExceeded)
+			return context.DeadlineExceeded
 		}
-		kind, data, fileErr := observeFile(w.root, path, min(maxReferenceBytes, max(0, atomic.LoadInt64(remaining))))
+		kind, data, fileErr := observeFile(root, name, min(maxReferenceBytes, max(0, atomic.LoadInt64(remaining))))
 		if fileErr != nil {
 			err = errors.Join(err, fmt.Errorf("files/%s: %w", path, fileErr))
-			continue
+			return nil
 		}
 		if len(data) != 0 && atomic.AddInt64(remaining, -int64(len(data))) < 0 {
-			return errors.Join(err, fmt.Errorf("files/%s: aggregate byte limit exceeded", path))
+			return fmt.Errorf("files/%s: aggregate byte limit exceeded", path)
 		}
 		want := "file"
 		if files[path].Absent {
 			want = "absent"
 		}
 		out[path] = *result.compare(prefix+"files/"+path, want, expected[path], kind, data)
+		return nil
+	}
+	paths := slices.Sorted(maps.Keys(files))
+	for len(paths) > 0 {
+		if !time.Now().Before(deadline) {
+			return errors.Join(err, context.DeadlineExceeded)
+		}
+		dir, _ := path.Split(paths[0])
+		n := 1
+		if result.MCP == nil && dir != "" {
+			for n < len(paths) && strings.HasPrefix(paths[n], dir) {
+				n++
+			}
+		}
+		if n == 1 {
+			dir = ""
+		}
+		var stop error
+		parentErr := inspectParent(w.root, dir, func(root *os.Root, rest string) {
+			for _, p := range paths[:n] {
+				if stop = inspect(root, rest+p[len(dir):], p); stop != nil {
+					return
+				}
+			}
+		})
+		if parentErr != nil {
+			err = errors.Join(err, fmt.Errorf("files/%s: %w", dir, parentErr))
+		}
+		if stop != nil {
+			return errors.Join(err, stop)
+		}
+		paths = paths[n:]
 	}
 	return err
 }

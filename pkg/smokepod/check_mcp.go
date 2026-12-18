@@ -360,6 +360,23 @@ func (s *mcpCase) expand(v any, budget *int, root bool) (any, error) {
 	}
 }
 
+func (x MCPExchange) replyComparison(want StepRequirement) (field string, expected, actual any) {
+	switch {
+	case want.ErrorCode == nil && x.ErrorCode == nil:
+		return "isError", want.Reply == "toolError", x.Kind == "toolError"
+	case want.ErrorCode == nil:
+		return "reply", want.Reply, map[string]any{"errorCode": x.ErrorCode}
+	case x.ErrorCode == nil:
+		return "reply", map[string]any{"errorCode": want.ErrorCode}, x.Kind
+	default:
+		return "errorCode", want.ErrorCode, x.ErrorCode
+	}
+}
+
+func (c stepCapture) sourceEvidence() Evidence {
+	return evidence("json", []byte(strconv.Quote(string(*c.From))))
+}
+
 func (s *mcpCase) grade(ctx context.Context, prefix string, step suiteStep, out *MCPStep, result map[string]any, x MCPExchange) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
@@ -381,16 +398,8 @@ func (s *mcpCase) grade(ctx context.Context, prefix string, step suiteStep, out 
 		s.result.compare(prefix+field, "json", a, "json", b)
 		return nil
 	}
-	if want.ErrorCode != nil || x.ErrorCode != nil {
-		if want.ErrorCode == nil {
-			return compare("reply", s.c.Steps[out.Index-1].Reply, map[string]any{"errorCode": x.ErrorCode}, true)
-		}
-		if x.ErrorCode == nil {
-			return compare("reply", map[string]any{"errorCode": want.ErrorCode}, x.Kind, true)
-		}
-		return compare("errorCode", want.ErrorCode, x.ErrorCode, true)
-	}
-	if err := compare("isError", *want.IsError, x.Kind == "toolError", true); err != nil {
+	field, expected, actual := x.replyComparison(s.c.Steps[out.Index-1])
+	if err := compare(field, expected, actual, true); err != nil || field != "isError" {
 		return err
 	}
 	for _, p := range slices.Sorted(maps.Keys(want.Values)) {
@@ -462,7 +471,7 @@ func (s *mcpCase) grade(ctx context.Context, prefix string, step suiteStep, out 
 			}
 		}
 		if problem != "" {
-			s.result.Differences = append(s.result.Differences, Difference{prefix + "capture/" + name, evidence("json", []byte(strconv.Quote(string(*capture.From)))), Evidence{Kind: problem}})
+			s.result.Differences = append(s.result.Differences, Difference{prefix + "capture/" + name, capture.sourceEvidence(), Evidence{Kind: problem}})
 			continue
 		}
 		data, err := json.Marshal(value, json.Deterministic(true))

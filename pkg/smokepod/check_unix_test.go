@@ -20,6 +20,27 @@ func assertStopped(t *testing.T, pid int) {
 	}
 }
 
+func TestCheckParentReplacement(t *testing.T) {
+	dir := suiteTemp(t)
+	suiteWrite(t, dir, "data/sub/a", "a")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	err = inspectParent(root, "data/sub/", func(_ *os.Root, _ string) {
+		if err := root.Rename("data", "old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := root.Symlink("old", "data"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "changed during inspection") {
+		t.Fatalf("accepted replaced ancestor: %v", err)
+	}
+}
+
 func TestCheckUnsafeFiles(t *testing.T) {
 	target := checkTarget(t, "")
 	pipe := checked(t, target, checkSuite(t, `{"id":"pipe","args":["pipe"],"expect":{"files":{"report":{"absent":true}}}}`))
