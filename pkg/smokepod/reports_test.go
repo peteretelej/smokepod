@@ -383,4 +383,165 @@ func TestReportsMCPExchanges(t *testing.T) {
 			t.Fatal("accepted a request with a different numeric capture")
 		}
 	})
+	t.Run("padded reply preview contradictions", func(t *testing.T) {
+		dir := mcpFixture(t, "", `{"call":"echo","arguments":{},"expect":{"values":{"/content/0/text":"id=abc id=def"}}}`)
+		r, err := Check(t.Context(), CheckOptions{Suite: dir, Target: peer})
+		if err != nil || !r.Passed() {
+			t.Fatal(r, err)
+		}
+		suite, err := resolveSuite(dir, r.OS, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.validate(suite); err != nil {
+			t.Fatal(err)
+		}
+		base := reportJSON(t, r)
+		for name, reply := range map[string]func(int64) string{
+			"padded inside envelope": func(id int64) string {
+				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"content":[]}%s}`, id, strings.Repeat(" ", 160))
+			},
+			"padded after envelope": func(id int64) string {
+				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"content":[]}}%s`, id, strings.Repeat(" ", 160))
+			},
+			"wrong visible reply ID": func(id int64) string {
+				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"%s"}]}}`, id+1, strings.Repeat("a", 160))
+			},
+			"visible toolError mismatch": func(id int64) string {
+				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"isError":true,"content":[]}%s}`, id, strings.Repeat(" ", 160))
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				var tampered Report
+				if err := json.Unmarshal([]byte(base), &tampered); err != nil {
+					t.Fatal(err)
+				}
+				x := &tampered.Results[0].MCP.Launches[0].Exchanges[3]
+				ev := evidence("json", []byte(reply(x.ID)))
+				x.Reply = &ev
+				if tampered.validate(suite) == nil {
+					t.Fatalf("accepted tampered padded reply: %s", name)
+				}
+			})
+		}
+		// A valid truncated reply whose 128-byte cut splits a multibyte UTF-8 rune still validates.
+		var utf8OK Report
+		if err := json.Unmarshal([]byte(base), &utf8OK); err != nil {
+			t.Fatal(err)
+		}
+		ux := &utf8OK.Results[0].MCP.Launches[0].Exchanges[3]
+		prefix := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"id=abc id=def"}],"pad":"`, ux.ID)
+		padLen := previewBytes - len(prefix) - 1
+		ev := evidence("json", []byte(prefix+strings.Repeat("a", padLen)+"é"+strings.Repeat("b", 40)+`"}}`))
+		ux.Reply = &ev
+		if err := utf8OK.validate(suite); err != nil {
+			t.Fatalf("rejected truncated reply with split UTF-8 preview: %v", err)
+		}
+	})
+	t.Run("impossible unused regex capture", func(t *testing.T) {
+		dir := mcpFixture(t, "", `{"call":"echo","arguments":{"pad":"`+strings.Repeat("p", 160)+`"},"expect":{},"capture":{"id":{"from":"/content/0/text","match":"^id=([a-z]+)","group":1},"raw":{"from":"/structuredContent/pad"}}}`)
+		r, err := Check(t.Context(), CheckOptions{Suite: dir, Target: peer})
+		if err != nil || !r.Passed() {
+			t.Fatal(r, err)
+		}
+		suite, err := resolveSuite(dir, r.OS, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.validate(suite); err != nil {
+			t.Fatal(err)
+		}
+		if r.Results[0].MCP.Launches[0].Exchanges[3].Reply.Bytes <= previewBytes {
+			t.Fatal("need truncated reply to exercise partial capture path")
+		}
+		base := reportJSON(t, r)
+		for name, bad := range map[string]string{
+			"boolean":          "false",
+			"empty string":     `""`,
+			"truncated object": `{"k":"` + strings.Repeat("x", 160) + `"}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				var tampered Report
+				if err := json.Unmarshal([]byte(base), &tampered); err != nil {
+					t.Fatal(err)
+				}
+				tampered.Results[0].MCP.Steps[0].Captures["id"] = evidence("json", []byte(bad))
+				if tampered.validate(suite) == nil {
+					t.Fatalf("accepted impossible regex capture %s", name)
+				}
+			})
+		}
+		// Pointer-only capture still accepts non-string non-null values.
+		var pointerOK Report
+		if err := json.Unmarshal([]byte(base), &pointerOK); err != nil {
+			t.Fatal(err)
+		}
+		pointerOK.Results[0].MCP.Steps[0].Captures["raw"] = evidence("json", []byte("false"))
+		if err := pointerOK.validate(suite); err != nil {
+			t.Fatalf("rejected valid pointer-only capture: %v", err)
+		}
+	})
+	t.Run("MCP traffic totals", func(t *testing.T) {
+		dir := mcpFixture(t, "", `{"call":"echo","arguments":{},"expect":{}}`)
+		r, err := Check(t.Context(), CheckOptions{Suite: dir, Target: peer})
+		if err != nil || !r.Passed() {
+			t.Fatal(r, err)
+		}
+		suite, err := resolveSuite(dir, r.OS, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := reportJSON(t, r)
+		// Boundary: pings + notifications + exchanges == maxFrames (256) vs 257.
+		for _, total := range []int{maxFrames, maxFrames + 1} {
+			var changed Report
+			if err := json.Unmarshal([]byte(base), &changed); err != nil {
+				t.Fatal(err)
+			}
+			l := &changed.Results[0].MCP.Launches[0]
+			l.Notifications = total - l.Pings - len(l.Exchanges)
+			err := changed.validate(suite)
+			if (err == nil) != (total == maxFrames) {
+				t.Fatalf("incoming total %d: got %v", total, err)
+			}
+		}
+		// Stream byte total: nine 1 MiB replies in one launch exceed maxStreamBytes (8 MiB).
+		nineSteps := strings.TrimSuffix(strings.Repeat(`{"call":"echo","arguments":{},"expect":{}},`, 9), ",")
+		nineDir := mcpFixture(t, "", nineSteps)
+		nineReport, err := Check(t.Context(), CheckOptions{Suite: nineDir, Target: peer})
+		if err != nil || !nineReport.Passed() {
+			t.Fatal(nineReport, err)
+		}
+		nineSuite, err := resolveSuite(nineDir, nineReport.OS, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := &nineReport.Results[0].MCP.Launches[0]
+		for i := 3; i < len(l.Exchanges); i++ {
+			ev := evidence("json", []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"%s"}]}}`, l.Exchanges[i].ID, strings.Repeat("a", maxFrame-80))))
+			l.Exchanges[i].Reply = &ev
+		}
+		if nineReport.validate(nineSuite) == nil {
+			t.Fatal("accepted launch whose replies exceed maxStreamBytes")
+		}
+		// Run-wide observed budget: 9 launches * 7.5 MiB stderr exceeds maxObservedBytes (64 MiB).
+		restartSteps := `{"call":"echo","arguments":{},"expect":{}}` + strings.Repeat(`,{"restart":true},{"call":"echo","arguments":{},"expect":{}}`, 8)
+		restartDir := mcpFixture(t, "", restartSteps)
+		restartReport, err := Check(t.Context(), CheckOptions{Suite: restartDir, Target: peer})
+		if err != nil || !restartReport.Passed() {
+			t.Fatal(restartReport, err)
+		}
+		restartSuite, err := resolveSuite(restartDir, restartReport.OS, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bigStderr := Evidence{Kind: "bytes", Bytes: (7 << 20) + (512 << 10), SHA256: digest(nil), Preview: `"` + strings.Repeat("s", previewBytes) + `"...`}
+		for i := range restartReport.Results[0].MCP.Launches {
+			cp := bigStderr
+			restartReport.Results[0].MCP.Launches[i].Stderr = &cp
+		}
+		if restartReport.validate(restartSuite) == nil {
+			t.Fatal("accepted session whose combined observed bytes exceed maxObservedBytes")
+		}
+	})
 }

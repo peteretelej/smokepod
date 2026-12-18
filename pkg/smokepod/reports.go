@@ -380,10 +380,17 @@ func validPartialReply(spec suiteStep, prefix string, diffs map[string]Differenc
 		return false
 	}
 	for name, value := range step.Captures {
-		if _, ok := spec.Capture[name]; !ok || failed[name] || !value.hasJSON(maxCaptureBytes) {
+		capture, ok := spec.Capture[name]
+		if !ok || failed[name] || !value.hasJSON(maxCaptureBytes) {
 			return false
 		}
 		if value.Bytes > previewBytes {
+			if capture.pattern != nil {
+				raw, err := strconv.Unquote(strings.TrimSuffix(value.Preview, "..."))
+				if err != nil || !strings.HasPrefix(raw, `"`) {
+					return false
+				}
+			}
 			truncated[name] = value
 			continue
 		}
@@ -391,6 +398,12 @@ func validPartialReply(spec suiteStep, prefix string, diffs map[string]Differenc
 		v := jsontext.Value(raw)
 		if err != nil || !v.IsValid() || v.Kind() == jsontext.KindNull {
 			return false
+		}
+		if capture.pattern != nil {
+			var text string
+			if v.Kind() != jsontext.KindString || json.Unmarshal(v, &text) != nil || text == "" {
+				return false
+			}
 		}
 		values[name] = v
 	}

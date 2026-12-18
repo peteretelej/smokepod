@@ -450,12 +450,15 @@ file after the run invalidates that evidence.
 Each case needs its own staged executable path. A restart reuses the
 path within that session. The observed exit must fit the reporting
 platform, even on a mismatch. For MCP, the collector checks initialization
-messages and reconciles complete discovery pages with the cursors and
-recorded tools. It rebuilds call requests from the selected arguments,
-available typed captures and workspace paths on the reporting platform.
-For each complete reply it repeats the response assertions and capture
-checks. Missing or altered differences invalidate the report, as do
-later steps after a failed checkpoint.
+messages, per-connection frame and stream budgets, and complete
+discovery pages with the cursors and recorded tools. It rebuilds call
+requests from the selected arguments, available typed captures and
+workspace paths on the reporting platform. For each reply whose result
+or error fits in the preview it validates the visible envelope and
+repeats the response assertions and capture checks, and for truncated
+replies it still enforces visible envelope fields and regex capture
+string shapes. Missing or altered differences invalidate the report, as
+do later steps after a failed checkpoint.
 
 The collector compares each reconstructed request with its full digest
 even when the preview is short. If a call uses a truncated capture, the
