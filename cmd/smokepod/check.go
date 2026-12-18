@@ -30,7 +30,7 @@ type exactRun struct {
 
 func (x *exactRun) command(name string) *cli.Command {
 	cmd := &cli.Command{
-		Name: name, Usage: "Check a JSON suite against a native executable",
+		Name: name, Usage: "Check literal commands or MCP sessions against a native executable",
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "suite", Usage: "Suite directory or JSON file", OnlyOnce: true},
 			&cli.StringFlag{Name: "target", Usage: "Explicit executable path", OnlyOnce: true},
@@ -41,7 +41,7 @@ func (x *exactRun) command(name string) *cli.Command {
 		Action:       x.action,
 	}
 	if name == "draft" {
-		cmd.Usage = "Record a single case in a new directory"
+		cmd.Usage = "Record one literal command in a new directory"
 		cmd.ArgsUsage = "--target PATH --case ID --out DIR (--suite PATH | -- [arguments...])"
 		cmd.Flags = append(cmd.Flags, &cli.StringFlag{Name: "out", Usage: "Fresh destination outside the suite", OnlyOnce: true})
 	}
@@ -193,7 +193,15 @@ func (x *exactRun) render(command string) string {
 			if command == "draft" && strings.HasPrefix(d.Field, "files/") {
 				prefix = "file effect (not accepted) "
 			}
-			fmt.Fprintf(&out, "  %s%s expected %s, observed %s\n", prefix, d.Field, describe(d.Expected), describe(d.Actual))
+			field := d.Field
+			if result.MCP != nil {
+				quoted := strconv.QuoteToASCII(field)
+				field = quoted[1 : len(quoted)-1]
+			}
+			fmt.Fprintf(&out, "  %s%s expected %s, observed %s\n", prefix, field, describe(d.Expected), describe(d.Actual))
+		}
+		if m := result.MCP; m != nil && m.Unrun != 0 {
+			fmt.Fprintf(&out, "  stopped after step %d, %d unrun\n", len(m.Steps), m.Unrun)
 		}
 	}
 	for _, problem := range x.report.Errors {

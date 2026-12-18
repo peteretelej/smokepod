@@ -3,7 +3,9 @@ package smokepod
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -46,6 +48,7 @@ type CheckResult struct {
 }
 
 type Observation struct {
+	MCP    *MCPSession         `json:"mcp,omitempty"`
 	Launch *Launch             `json:"launch,omitempty"`
 	Exit   *int                `json:"exit,omitempty"`
 	Signal string              `json:"signal,omitempty"`
@@ -95,7 +98,7 @@ func InvalidCheck(err error) Report {
 
 func evidence(kind string, data []byte) Evidence {
 	e := Evidence{Kind: kind}
-	if kind == "file" || kind == "bytes" {
+	if kind == "file" || kind == "bytes" || kind == "json" || kind == "pattern" {
 		e.Bytes = len(data)
 		e.SHA256 = digest(data)
 		e.Preview = strconv.QuoteToASCII(string(data[:min(128, len(data))]))
@@ -133,12 +136,17 @@ func (r Report) complete() error {
 			return fmt.Errorf("unexpected or duplicate result for %q", c.ID)
 		}
 		seen[c.key()] = true
-		if result.Launch == nil || result.Launch.PID <= 0 || result.Launch.Path == "" || result.Launch.SHA256 != r.Target.SHA256 ||
-			result.Exit == nil || result.Signal != "" || !result.Stdout.hasBytes("bytes") || !result.Stderr.hasBytes("bytes") ||
-			c.Files == nil || result.Files == nil || len(result.Files) != len(c.Files) || result.Differences == nil {
+		if c.Files == nil || result.Files == nil || len(result.Files) != len(c.Files) || result.Differences == nil {
 			return fmt.Errorf("incomplete observation for %q", c.ID)
 		}
-		if result.Status == "pass" && (*result.Exit < 0 || *result.Exit > 255) {
+		if len(c.Steps) > 0 {
+			if !result.completeSession(c, r.Target) {
+				return fmt.Errorf("incomplete MCP session for %q", c.ID)
+			}
+		} else if result.MCP != nil || result.Launch == nil || result.Launch.PID <= 0 || result.Launch.Path == "" || result.Launch.SHA256 != r.Target.SHA256 ||
+			result.Exit == nil || result.Signal != "" || !result.Stdout.hasBytes("bytes") || !result.Stderr.hasBytes("bytes") {
+			return fmt.Errorf("incomplete command observation for %q", c.ID)
+		} else if result.Status == "pass" && (*result.Exit < 0 || *result.Exit > 255) {
 			return fmt.Errorf("inconsistent exit for %q", c.ID)
 		}
 		for path, req := range c.Files {
@@ -168,4 +176,100 @@ func (r Report) Passed() bool {
 		}
 	}
 	return true
+}
+
+func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool {
+	m := r.MCP
+	if m == nil || len(m.Launches) == 0 || len(m.Steps) == 0 || len(m.Steps) > len(c.Steps) || m.Unrun != len(c.Steps)-len(m.Steps) ||
+		r.Launch != nil || r.Exit != nil || r.Signal != "" || r.Stdout != nil || r.Stderr != nil {
+		return false
+	}
+	if m.Unrun != 0 {
+		prefix := fmt.Sprintf("steps/%d/", len(m.Steps))
+		if !slices.ContainsFunc(r.Differences, func(d Difference) bool { return strings.HasPrefix(d.Field, prefix) }) {
+			return false
+		}
+	}
+	step := 0
+	for i, launch := range m.Launches {
+		if launch.PID <= 0 || launch.Path == "" || launch.SHA256 != target.SHA256 || launch.Exit == nil || *launch.Exit != 0 || launch.Signal != "" ||
+			!launch.Stderr.hasBytes("bytes") || launch.Protocol != mcpVersion || launch.Server == "" || launch.Version == "" ||
+			!launch.Initialized.hasBytes("json") || len(launch.Tools) == 0 || len(launch.Exchanges) < 3 {
+			return false
+		}
+		pageEnd := 1
+		for pageEnd < len(launch.Exchanges) && launch.Exchanges[pageEnd].Method == "tools/list" {
+			pageEnd++
+		}
+		if launch.Exchanges[0].Method != "initialize" || pageEnd < 2 || pageEnd > maxPages+1 {
+			return false
+		}
+		ids := map[int64]bool{}
+		for j, x := range launch.Exchanges {
+			if ids[x.ID] || x.ID < 0 || x.ID >= 1<<53 || !x.Request.hasBytes("json") || !x.Reply.hasBytes("json") ||
+				x.Request.Bytes == 0 || x.Request.Bytes > maxFrame || x.Reply.Bytes == 0 || x.Reply.Bytes > maxFrame ||
+				(x.Kind == "error") != (x.ErrorCode != nil) || j < pageEnd && x.Kind != "result" {
+				return false
+			}
+			ids[x.ID] = true
+		}
+		call := pageEnd
+		if step >= len(m.Steps) || (i > 0) != (m.Steps[step].Kind == "restart") {
+			return false
+		}
+		for step < len(m.Steps) && m.Steps[step].Launch == i+1 {
+			got, want := m.Steps[step], c.Steps[step]
+			if got.Index != step+1 || got.Name != want.Name || got.Kind != want.Kind || got.Files == nil || got.Captures == nil || len(got.Files) != len(want.Files) ||
+				(got.Kind == "write") != (got.Write != nil) || got.Kind != "call" && len(got.Captures) > 0 {
+				return false
+			}
+			switch got.Kind {
+			case "restart":
+				if call != pageEnd {
+					return false
+				}
+			case "write":
+				if !got.Write.hasBytes("file") {
+					return false
+				}
+			case "call":
+				if call >= len(launch.Exchanges) {
+					return false
+				}
+				x := launch.Exchanges[call]
+				if x.Method != "tools/call" || x.Tool != got.Name || !slices.Contains(launch.Tools, x.Tool) || (x.Kind != "result" && x.Kind != "toolError" && x.Kind != "error") {
+					return false
+				}
+				call++
+				for path, rule := range want.Files {
+					e := got.Files[path]
+					if !e.hasBytes("file") && e.Kind != "absent" && e.Kind != "directory" && e.Kind != "special" {
+						return false
+					}
+					if r.Status == "pass" && (rule.Absent && e.Kind != "absent" || !rule.Absent && e.Kind != "file") {
+						return false
+					}
+				}
+				if r.Status == "pass" || step+1 < len(m.Steps) {
+					if x.Kind != want.Reply || (x.ErrorCode == nil) != (want.ErrorCode == nil) || x.ErrorCode != nil && *x.ErrorCode != *want.ErrorCode ||
+						!slices.Equal(slices.Sorted(maps.Keys(got.Captures)), want.Captures) {
+						return false
+					}
+					for _, name := range want.Captures {
+						value := got.Captures[name]
+						if !value.hasBytes("json") {
+							return false
+						}
+					}
+				}
+			default:
+				return false
+			}
+			step++
+		}
+		if call == pageEnd || call != len(launch.Exchanges) {
+			return false
+		}
+	}
+	return step == len(m.Steps)
 }

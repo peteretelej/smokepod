@@ -51,7 +51,7 @@ func portableComponent(name string) bool {
 	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$":
 		return false
 	}
-	return !(len(base) == 4 && (base[:3] == "COM" || base[:3] == "LPT") && base[3] >= '0' && base[3] <= '9')
+	return len(base) != 4 || base[:3] != "COM" && base[:3] != "LPT" || base[3] < '0' || base[3] > '9'
 }
 
 func splitSuitePath(path string) (string, []string, error) {

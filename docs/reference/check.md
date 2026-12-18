@@ -58,7 +58,8 @@ binary files under `samples/` beside `suite.json`.
 | Field | Meaning |
 | --- | --- |
 | `id` | Required. Unique across all cases, including disabled cases and variants. |
-| `args` | Required array of literal strings, possibly empty. Spaces, empty arguments and patterns are preserved. NUL is invalid. |
+| `args` | Required for commands. Array of literal strings, possibly empty. Spaces, empty arguments and patterns are preserved. NUL is invalid. |
+| `steps` | Required for [MCP sessions](#mcp-sessions). Replaces `args` and `stdin`. |
 | `variant` | Optional label. Omission gives an empty variant in the inventory. |
 | `disabled` | Boolean, defaults to `false`. |
 | `platforms` | Nonempty list of distinct names. Omission enables `linux`, `windows` and `darwin`. |
@@ -79,6 +80,118 @@ encoding conversion occurs. The empty string requires zero bytes.
 Every input implicitly requires unchanged final bytes, even on nonzero exit.
 An exact path in `expect.files` overrides that requirement. Other outputs
 need an explicit entry to be checked. Omitting `expect` uses every default.
+
+## MCP sessions
+
+Use the same `check` command for a Model Context Protocol (MCP) server
+that starts without arguments and speaks stdio. The [Largefile
+example](../../examples/mcp/) edits a file twice and verifies that the
+older backup survives a restart. A shorter case can exercise an edit
+and check what the next request sees.
+
+```json
+{
+  "version": 1,
+  "cases": [{
+    "id": "stale",
+    "input": { "price.txt": "price=1\r\n" },
+    "steps": [
+      {
+        "call": "edit_content",
+        "arguments": {
+          "absolute_file_path": { "path": "price.txt" },
+          "preview": true,
+          "changes": [{ "search": "price=1", "replace": "price=2" }]
+        },
+        "expect": { "files": { "price.txt": "price=1\r\n" } },
+        "capture": {
+          "hash": {
+            "from": "/content/0/text",
+            "match": "^committed=false preview=true content_hash=([^ ]+) ",
+            "group": 1
+          }
+        }
+      },
+      { "write": { "path": "price.txt", "value": "price=1\r\nnote=keep\r\n" } },
+      {
+        "call": "edit_content",
+        "arguments": {
+          "absolute_file_path": { "path": "price.txt" },
+          "expected_hash": { "ref": "hash" },
+          "changes": [{ "search": "price=1", "replace": "price=2" }]
+        },
+        "expect": {
+          "isError": true,
+          "values": { "/content/0/type": "text" },
+          "match": { "/content/0/text": "^committed=false\\nStale expected_hash" }
+        }
+      }
+    ],
+    "expect": { "files": { "price.txt": "price=1\r\nnote=keep\r\n" } }
+  }]
+}
+```
+
+The preview returns a hash of the original bytes. The intervening write
+simulates another editor. The server must reject the old hash and preserve
+both lines exactly, including their CRLF endings.
+
+Use 1 to 32 steps. Start and end with a call. Each step has one operation.
+
+- `call` names a discovered tool. Supply `arguments` and `expect` objects,
+  even when empty. An empty expectation requires a valid tool result
+  with `isError` false or omitted. `isError: true` expects a tool error.
+  To require a JSON-RPC error instead, set `errorCode` to a signed
+  64-bit integer and omit `isError`, `values`, `match` and `capture`.
+  A transport failure cannot satisfy either error expectation.
+- `write` replaces an existing regular input file. The `value` uses the
+  same byte syntax as `input`. The replacement leaves final requirements
+  intact, so declare any changed final bytes in the case's `expect.files`.
+- `restart: true` closes stdin and requires a clean exit before a fresh
+  handshake and tool discovery. Run at least one call per connection.
+  Files, the private home and captures survive only within this case.
+
+At the case level, only `expect.files` applies to sessions. Inside a
+call, `expect.files` checks the named files immediately, even after an
+error response. Use `expect.values` for literal JSON and `expect.match`
+for Go regular expressions on strings. Keys are JSON Pointers relative
+to the result object. `""` selects the whole result, `~0` denotes `~`
+and `~1` denotes `/`. Object key order is immaterial. Types, array order
+and number spelling matter. Matching uses the full response before
+preview limits. Anchor a pattern with `^` and `$` for an exact match.
+
+`capture` maps unique case-local names to a `from` pointer. The selected
+value must exist and be non-null. To extract text, specify both `match`
+and a one-based `group`. Exactly one match must produce a nonempty
+group. Only successful results can supply captures. Names for tools and
+captures use the case ID alphabet and length.
+
+Two object forms are reserved in argument values, including inside arrays.
+`{"ref":"name"}` inserts a previous capture with its original JSON type.
+Captured data is never interpreted again. `{"path":"price.txt"}` expands
+to an absolute path for an input or a declared final file in this workspace.
+Keep each form to a single key. Literal strings are passed unchanged.
+Give every argument the server needs. Smokepod cannot infer that omitting
+an optional backup ID will select the wrong backup.
+
+Smokepod supports the [2025-11-25 lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+and [stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
+It requires that revision and the tools capability, follows discovery
+cursors, answers ping and accepts interleaved notifications. One request
+is outstanding at a time. Other server requests, unsupported versions,
+malformed messages, missing replies and nonzero shutdown are run errors.
+Server stderr is captured separately. A lost response can follow a
+committed write. Smokepod never retries the call.
+
+| MCP resource | Limit |
+| --- | --- |
+| Message | 1 MiB before newline |
+| Incoming messages per connection | 256, each up to 65,536 tokens and 32 nesting levels |
+| Discovery per connection | 32 pages and 512 tools |
+| Response selectors per call | 16 total across values, match and capture |
+| Pattern | 1 to 512 UTF-8 bytes |
+| Captures per case | 32, up to 128 KiB encoded per value |
+| Substitutions per call | 64, subject to the message limit |
 
 ## Planning from Go
 
@@ -141,7 +254,7 @@ Digests are lowercase hexadecimal SHA-256. `SuiteDigest` covers the exact
 document bytes. `References` maps selected reference paths to the digest
 of each file's bytes. `PlanDigest` covers the normalized selection, including
 the selector, ordered cases, platform, variant, arguments, exact bytes,
-file requirements and selected references. Filtering a single-case suite
+file requirements, session steps and selected references. Filtering a single-case suite
 changes this identity. Explicit defaults and object key order do not.
 
 The plan uses the `smokepod.plan.v1` domain, length-prefixed fields,
@@ -246,9 +359,22 @@ two seconds to deliver the error report.
   Observed absence has `kind` equal to `absent`. A failed launch never
   creates a completed result.
 
+For sessions, `cases[].steps` lists required operations. The result's
+`mcp` object replaces direct launch and stream fields. Each entry in
+`launches` records one server process, negotiated version, tools, stderr,
+initialization and request/reply evidence. Exchanges distinguish `result`,
+`toolError` and `error`, with `errorCode` for the last kind. `mcp.steps`
+records one-based indices and launch numbers, writes, captures and file
+checkpoints. A mismatch stops the sequence with a difference such as
+`steps/2/values/content/0/text` and `unrun` gives the remaining count.
+The checker still inspects final files after shutdown, including on a
+lost reply when it can confirm the server has stopped.
+
 Treat report contents as untrusted data when presenting them in CI.
 
 ## Record an editable draft
+
+Draft supports literal commands only. Write MCP expectations by hand.
 
 ```sh
 smokepod draft --target ./myapp --case greet --out proposed -- greet world

@@ -20,7 +20,7 @@ How-to guides:
 Reference:
 
 - [reference/check.md](reference/check.md) covers check and draft, JSON
-  suites, file expectations, execution limits and reports
+  suites, native MCP sessions, file expectations, execution limits and reports
 - [reference/test-format.md](reference/test-format.md): the full
   `.test` file syntax: sections, commands, matching, directives
 - [reference/config-reference.md](reference/config-reference.md): all

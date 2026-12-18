@@ -130,6 +130,10 @@ func executeChecks(ctx context.Context, suite *resolvedSuite, path string) (repo
 func observeCase(ctx context.Context, w *workspace, target executable, c resolvedCase, remaining *int64) (CheckResult, capture, error) {
 	ctx, cancel := context.WithTimeout(ctx, caseTimeout)
 	defer cancel()
+	if c.sequence != nil {
+		session, err := observeMCP(ctx, w, target, c, remaining)
+		return session.result, capture{}, err
+	}
 	got, err := w.run(ctx, target, c, remaining)
 	result := CheckResult{CaseKey: c.key(), Differences: []Difference{}, Observation: Observation{
 		Launch: got.launch, Exit: got.exit, Signal: got.signal, Files: make(map[string]Evidence),
@@ -149,14 +153,25 @@ func observeCase(ctx context.Context, w *workspace, target executable, c resolve
 	if !got.stopped {
 		return result, got, err
 	}
+	err = result.finalFiles(ctx, w, c, remaining, err)
+	return result, got, err
+}
+
+func (result *CheckResult) finalFiles(ctx context.Context, w *workspace, c resolvedCase, remaining *int64, err error) error {
 	if verifyErr := w.verify(); verifyErr != nil {
-		return result, got, errors.Join(err, verifyErr)
+		return errors.Join(err, verifyErr)
 	}
 	// Cleanup and safe evidence after cancellation have their own small budget.
 	deadline := time.Now().Add(cleanupTimeout)
-	for _, path := range slices.Sorted(maps.Keys(c.Files)) {
+	err = errors.Join(err, result.checkFiles(w, deadline, remaining, "", c.Files, c.Expected, result.Files))
+	return result.finish(ctx, deadline, err)
+}
+
+func (result *CheckResult) checkFiles(w *workspace, deadline time.Time, remaining *int64, prefix string, files map[string]FileRequirement, expected map[string][]byte, out map[string]Evidence) error {
+	var err error
+	for _, path := range slices.Sorted(maps.Keys(files)) {
 		if !time.Now().Before(deadline) {
-			break
+			return errors.Join(err, context.DeadlineExceeded)
 		}
 		kind, data, fileErr := observeFile(w.root, path, min(maxReferenceBytes, max(0, *remaining)))
 		if fileErr != nil {
@@ -165,13 +180,12 @@ func observeCase(ctx context.Context, w *workspace, target executable, c resolve
 		}
 		*remaining -= int64(len(data))
 		want := "file"
-		if c.Files[path].Absent {
+		if files[path].Absent {
 			want = "absent"
 		}
-		result.Files[path] = *result.compare("files/"+path, want, c.Expected[path], kind, data)
+		out[path] = *result.compare(prefix+"files/"+path, want, expected[path], kind, data)
 	}
-	err = result.finish(ctx, deadline, err)
-	return result, got, err
+	return err
 }
 
 func (r *CheckResult) finish(ctx context.Context, inspectionDeadline time.Time, err error) error {

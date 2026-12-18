@@ -1,10 +1,26 @@
 {
   "valid": {
+    "session": {"version":1,"cases":[{"id":"x","input":{"x":""},"steps":[{"call":"edit","arguments":{"name":{"path":"x"}},"expect":{"isError":false,"values":{"/count":9007199254740993},"match":{"/text":"^ok"},"files":{"x":{"file":"data"}}},"capture":{"id":{"from":"/text","match":"id=(.+)","group":1}}},{"write":{"path":"x","value":{"file":"data"}}},{"restart":true},{"call":"restore","arguments":{"nested":[{"ref":"id"}]},"expect":{"errorCode":-123}}]}]},
+    "empty result checks": {"version":1,"cases":[{"id":"x","steps":[{"call":"ping","arguments":{},"expect":{}}]}]},
     "defaults": {"version":1,"cases":[{"id":"x","args":[]}]},
     "literal": {"version":1,"cases":[{"id":"x-y.Z_2","variant":"a-1","args":[""," * ","\uD83D\uDE00"],"platforms":["linux","windows","darwin"],"disabled":false,"stdin":"\u0000","input":{"a b/file":"\r\n"},"expect":{"exit":255,"stdout":"","stderr":"\n","files":{"a b/file":{"absent":true},".new":""}}}]},
     "references": {"version":1,"cases":[{"id":"x","args":[],"stdin":{"file":"data"},"input":{"d/f":{"file":"data"}},"expect":{"exit":0,"stdout":{"file":"data"},"stderr":{"file":"data"},"files":{"d/f":{"file":"data"}}}}]}
   },
   "invalid": {
+    "empty session": {"version":1,"cases":[{"id":"x","steps":[]}]},
+    "mix command and session": {"version":1,"cases":[{"id":"x","args":[],"steps":[{"call":"x","arguments":{},"expect":{}}]}]},
+    "session exit": {"version":1,"cases":[{"id":"x","expect":{"exit":0},"steps":[{"call":"x","arguments":{},"expect":{}}]}]},
+    "session stdout": {"version":1,"cases":[{"id":"x","expect":{"stdout":""},"steps":[{"call":"x","arguments":{},"expect":{}}]}]},
+    "session stdin": {"version":1,"cases":[{"id":"x","stdin":"","steps":[{"call":"x","arguments":{},"expect":{}}]}]},
+    "missing expectation": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{}}]}]},
+    "missing arguments": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","expect":{}}]}]},
+    "missing call": {"version":1,"cases":[{"id":"x","steps":[{"restart":true}]}]},
+    "mixed step": {"version":1,"cases":[{"id":"x","steps":[{"restart":true,"call":"x","arguments":{},"expect":{}}]}]},
+    "mixed reply": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{},"expect":{"errorCode":1,"isError":false}}]}]},
+    "bad capture pointer": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{},"expect":{},"capture":{"a":{"from":"/~2"}}}]}]},
+    "mixed substitution": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{"n":[{"ref":"a","x":42}]},"expect":{}}]}]},
+    "unsafe write": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{},"expect":{}},{"write":{"path":"../x","value":""}}]}]},
+    "capture on error": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{},"expect":{"isError":true},"capture":{"a":{"from":""}}}]}]},
     "missing version": {"cases":[{"id":"x","args":[]}]},
     "wrong version": {"version":2,"cases":[{"id":"x","args":[]}]},
     "quoted version": {"version":"1","cases":[{"id":"x","args":[]}]},
@@ -51,6 +67,13 @@
     "unsafe reference": {"version":1,"cases":[{"id":"x","args":[],"stdin":{"file":"a//b"}}]}
   },
   "runtime": {
+    "undeclared write": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{},"expect":{}},{"write":{"path":"x","value":""}},{"call":"x","arguments":{},"expect":{}}]}]},
+    "undeclared path": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{"a":{"path":"x"}},"expect":{}}]}]},
+    "forward ref": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{"a":{"ref":"id"}},"expect":{},"capture":{"id":{"from":""}}}]}]},
+    "repeat capture": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{},"expect":{},"capture":{"id":{"from":""}}},{"call":"x","arguments":{},"expect":{},"capture":{"id":{"from":""}}}]}]},
+    "late restart": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{},"expect":{}},{"restart":true}]}]},
+    "invalid pattern": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{},"expect":{"match":{"/x":"["}}}]}]},
+    "invalid capture group": {"version":1,"cases":[{"id":"x","steps":[{"call":"x","arguments":{},"expect":{},"capture":{"a":{"from":"","match":"(a)","group":2}}}]}]},
     "same id with another variant": {"version":1,"cases":[{"id":"x","args":[],"variant":"a"},{"id":"x","args":[],"variant":"b"}]},
     "disabled case folding": {"version":1,"cases":[{"id":"x","args":[]},{"id":"X","args":[],"disabled":true}]},
     "disabled only": {"version":1,"cases":[{"id":"x","args":[],"disabled":true}]},

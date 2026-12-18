@@ -36,6 +36,7 @@ type Inventory struct {
 }
 
 type SelectedCase struct {
+	Steps    []StepRequirement          `json:"steps,omitempty"`
 	ID       string                     `json:"id"`
 	Variant  string                     `json:"variant"`
 	Platform string                     `json:"platform"`
@@ -59,10 +60,11 @@ type suiteCase struct {
 	Disabled  bool                  `json:"disabled,omitzero"`
 	Platforms []string              `json:"platforms,omitzero"`
 	Args      []string              `json:"args"`
+	Steps     []suiteStep           `json:"steps,omitzero"`
 	Stdin     suiteValue            `json:"stdin"`
 	Input     map[string]suiteValue `json:"input"`
 	Expect    struct {
-		Exit   int                   `json:"exit"`
+		Exit   *int                  `json:"exit,omitzero"`
 		Stdout suiteValue            `json:"stdout"`
 		Stderr suiteValue            `json:"stderr"`
 		Files  map[string]suiteValue `json:"files"`
@@ -70,12 +72,14 @@ type suiteCase struct {
 }
 
 type suiteValue struct {
-	text   string
-	file   string
-	absent bool
+	present bool
+	text    string
+	file    string
+	absent  bool
 }
 
 func (v *suiteValue) UnmarshalJSON(data []byte) error {
+	v.present = true
 	if data[0] == '"' {
 		return json.Unmarshal(data, &v.text)
 	}
@@ -108,6 +112,8 @@ type resolvedSuite struct {
 
 type resolvedCase struct {
 	SelectedCase
+	sequence       []suiteStep
+	sequenceDigest string
 	Platforms      []string
 	Args           []string
 	Stdin          []byte
@@ -257,7 +263,7 @@ func decodeSuite(data []byte) (suiteDocument, error) {
 			}
 		}
 	}
-	if err := json.Unmarshal(data, &doc, json.RejectUnknownMembers(true)); err != nil {
+	if err := json.Unmarshal(data, &doc, json.RejectUnknownMembers(true), exactNumbers); err != nil {
 		if e, ok := err.(*json.SemanticError); ok && e.Err == json.ErrUnknownName {
 			return doc, suiteMemberError(e.JSONPointer, e.Err)
 		}
@@ -291,15 +297,24 @@ func (c suiteCase) validate() error {
 			return fmt.Errorf("platforms[%d]: invalid or duplicate platform %s", i, suiteName(p))
 		}
 	}
+	if c.Steps != nil {
+		if c.Args != nil || c.Stdin.present || c.Expect.Exit != nil || c.Expect.Stdout.present || c.Expect.Stderr.present {
+			return fmt.Errorf("steps cannot be combined with args, stdin or command expectations")
+		}
+		if len(c.Steps) == 0 || len(c.Steps) > maxSteps {
+			return fmt.Errorf("steps must contain 1 to %d entries", maxSteps)
+		}
+		return nil
+	}
 	if c.Args == nil {
-		return fmt.Errorf("args is required")
+		return fmt.Errorf("args or steps is required")
 	}
 	for i, arg := range c.Args {
 		if strings.ContainsRune(arg, 0) {
 			return fmt.Errorf("args[%d] contains NUL", i)
 		}
 	}
-	if c.Expect.Exit < 0 || c.Expect.Exit > 255 {
+	if c.Expect.Exit != nil && (*c.Expect.Exit < 0 || *c.Expect.Exit > 255) {
 		return fmt.Errorf("expect.exit must be between 0 and 255")
 	}
 	return nil
@@ -307,7 +322,10 @@ func (c suiteCase) validate() error {
 
 func (src *suiteSource) resolveCase(c suiteCase, platform string, selected bool) (resolvedCase, error) {
 	var r resolvedCase
-	r.ID, r.Platform, r.Args, r.Exit = c.ID, platform, c.Args, c.Expect.Exit
+	r.ID, r.Platform, r.Args = c.ID, platform, c.Args
+	if c.Expect.Exit != nil {
+		r.Exit = *c.Expect.Exit
+	}
 	r.Platforms = c.Platforms
 	if c.Variant != nil {
 		r.Variant = *c.Variant
@@ -354,7 +372,10 @@ func (src *suiteSource) resolveCase(c suiteCase, platform string, selected bool)
 		}
 		r.Expected[path] = data
 	}
-	return r, nil
+	if c.Steps != nil {
+		err = src.resolveSteps(&r, c.Steps, paths, selected)
+	}
+	return r, err
 }
 
 func (src *suiteSource) bytes(v suiteValue, selected bool) ([]byte, error) {
@@ -415,7 +436,12 @@ func (s *resolvedSuite) planDigest(caseID string) string {
 		str(c.ID)
 		str(c.Variant)
 		str(c.Platform)
-		number(len(c.Args))
+		if c.sequence != nil {
+			number(-1)
+			str(c.sequenceDigest)
+		} else {
+			number(len(c.Args))
+		}
 		for _, arg := range c.Args {
 			str(arg)
 		}

@@ -137,6 +137,7 @@ type workspace struct {
 	base, dir, home, tmp string
 	root                 *os.Root
 	info, original       os.FileInfo
+	homeInfo, tmpInfo    os.FileInfo
 }
 
 func cleanupWorkspaces(work []*workspace, deadline time.Time) error {
@@ -247,6 +248,14 @@ func prepareWorkspace(ctx context.Context, c resolvedCase) (w *workspace, err er
 			return w, err
 		}
 	}
+	w.homeInfo, err = os.Lstat(w.home)
+	if err != nil {
+		return w, err
+	}
+	w.tmpInfo, err = os.Lstat(w.tmp)
+	if err != nil {
+		return w, err
+	}
 	root, err := os.OpenRoot(w.dir)
 	if err != nil {
 		return w, err
@@ -262,7 +271,11 @@ func prepareWorkspace(ctx context.Context, c resolvedCase) (w *workspace, err er
 		return w, err
 	}
 	defer func() { err = errors.Join(err, probe.Close()) }()
-	for _, path := range slices.Sorted(maps.Keys(c.Files)) {
+	paths := maps.Clone(c.Files)
+	for _, step := range c.Steps {
+		maps.Copy(paths, step.Files)
+	}
+	for _, path := range slices.Sorted(maps.Keys(paths)) {
 		if err = ctx.Err(); err != nil {
 			return w, err
 		}

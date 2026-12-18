@@ -317,8 +317,8 @@ func TestSuiteErrors(t *testing.T) {
 		suiteWrite(t, dir, "suite.json", `{"version":1,"cases":[{"id":"demo","args":[],`+bad+`}]}`)
 		_, err := ResolveSuite(dir, "linux", "")
 		if err == nil || !strings.Contains(err.Error(), "cases") || !strings.Contains(err.Error(), "expect") ||
-			!strings.Contains(err.Error(), "0") || !(strings.Contains(err.Error(), "stdour") ||
-			strings.Contains(err.Error(), "out") && strings.Contains(err.Error(), "missing")) {
+			!strings.Contains(err.Error(), "0") || !strings.Contains(err.Error(), "stdour") &&
+			(!strings.Contains(err.Error(), "out") || !strings.Contains(err.Error(), "missing")) {
 			t.Fatalf("missing location for %s: %v", bad, err)
 		}
 	}

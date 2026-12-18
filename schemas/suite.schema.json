@@ -37,10 +37,112 @@
         }
       ]
     },
+    "pointer": { "type": "string", "pattern": "^(?:/(?:[^~/]|~[01])*)*$" },
+    "match": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "literal": {
+      "oneOf": [
+        { "type": ["string", "number", "boolean"] },
+        { "type": "array", "items": { "$ref": "#/$defs/literal" } },
+        { "type": "object", "additionalProperties": { "$ref": "#/$defs/literal" } }
+      ]
+    },
+    "argument": {
+      "oneOf": [
+        { "type": ["string", "number", "boolean"] },
+        { "type": "array", "items": { "$ref": "#/$defs/argument" } },
+        {
+          "type": "object",
+          "propertyNames": { "not": { "enum": ["ref", "path"] } },
+          "additionalProperties": { "$ref": "#/$defs/argument" }
+        },
+        { "type": "object", "required": ["ref"], "properties": { "ref": { "$ref": "#/$defs/label" } }, "additionalProperties": false },
+        { "type": "object", "required": ["path"], "properties": { "path": { "$ref": "#/$defs/path" } }, "additionalProperties": false }
+      ]
+    },
+    "capture": {
+      "type": "object",
+      "required": ["from"],
+      "properties": {
+        "from": { "$ref": "#/$defs/pointer" },
+        "match": { "$ref": "#/$defs/match" },
+        "group": { "type": "integer", "minimum": 1 }
+      },
+      "dependentRequired": { "match": ["group"], "group": ["match"] },
+      "additionalProperties": false
+    },
+    "reply": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "isError": { "type": "boolean", "default": false },
+        "errorCode": { "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807 },
+        "values": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/pointer" },
+          "additionalProperties": { "$ref": "#/$defs/literal" }
+        },
+        "match": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/pointer" },
+          "additionalProperties": { "$ref": "#/$defs/match" }
+        },
+        "files": { "$ref": "#/$defs/expect/properties/files" }
+      },
+      "if": { "required": ["errorCode"] },
+      "then": { "properties": { "isError": false, "values": false, "match": false } }
+    },
+    "call": {
+      "type": "object",
+      "required": ["call", "arguments", "expect"],
+      "additionalProperties": false,
+      "properties": {
+        "call": { "$ref": "#/$defs/label" },
+        "arguments": { "type": "object", "additionalProperties": { "$ref": "#/$defs/argument" } },
+        "expect": { "$ref": "#/$defs/reply" },
+        "capture": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/label" },
+          "additionalProperties": { "$ref": "#/$defs/capture" }
+        }
+      },
+      "if": { "required": ["capture"] },
+      "then": { "properties": { "expect": { "properties": { "isError": { "const": false }, "errorCode": false } } } }
+    },
+    "step": {
+      "oneOf": [
+        { "$ref": "#/$defs/call" },
+        { "type": "object", "required": ["restart"], "properties": { "restart": { "const": true } }, "additionalProperties": false },
+        {
+          "type": "object",
+          "required": ["write"],
+          "additionalProperties": false,
+          "properties": {
+            "write": {
+              "type": "object",
+              "required": ["path", "value"],
+              "properties": { "path": { "$ref": "#/$defs/path" }, "value": { "$ref": "#/$defs/bytes" } },
+              "additionalProperties": false
+            }
+          }
+        }
+      ]
+    },
     "case": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "args"],
+      "required": ["id"],
+      "oneOf": [
+        { "required": ["args"], "properties": { "steps": false } },
+        {
+          "required": ["steps"],
+          "properties": {
+            "args": false,
+            "stdin": false,
+            "expect": { "properties": { "exit": false, "stdout": false, "stderr": false } }
+          }
+        }
+      ],
       "properties": {
         "id": { "$ref": "#/$defs/label" },
         "variant": { "$ref": "#/$defs/label" },
@@ -51,6 +153,11 @@
           "minItems": 1,
           "items": { "enum": ["linux", "windows", "darwin"] },
           "default": ["linux", "windows", "darwin"]
+        },
+        "steps": {
+          "type": "array", "minItems": 1, "maxItems": 32,
+          "items": { "$ref": "#/$defs/step" },
+          "contains": { "$ref": "#/$defs/call" }
         },
         "args": {
           "type": "array",

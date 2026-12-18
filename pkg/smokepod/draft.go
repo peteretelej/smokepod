@@ -63,7 +63,11 @@ func draftSuite(opts DraftOptions) (*resolvedSuite, error) {
 		return nil, fmt.Errorf("provide a case ID and either a suite or literal arguments after --")
 	}
 	if opts.Suite != "" {
-		return resolveSuite(opts.Suite, runtime.GOOS, opts.Case)
+		suite, err := resolveSuite(opts.Suite, runtime.GOOS, opts.Case)
+		if err == nil && suite.Cases[0].sequence != nil {
+			return nil, fmt.Errorf("draft records literal commands only, not MCP sessions")
+		}
+		return suite, err
 	}
 	c := suiteCase{ID: opts.Case, Args: opts.Args}
 	doc, err := json.Marshal(suiteDocument{Version: 1, Cases: []suiteCase{c}})
@@ -234,7 +238,9 @@ func encodeDraft(c resolvedCase, got capture, compact bool, value func([]byte) s
 			entry.Input[path] = value(c.Input[path])
 		}
 	}
-	entry.Expect.Exit = *got.exit
+	if !compact || *got.exit != 0 {
+		entry.Expect.Exit = got.exit
+	}
 	entry.Expect.Stdout = value(got.stdout)
 	entry.Expect.Stderr = value(got.stderr)
 	for _, path := range slices.Sorted(maps.Keys(c.Files)) {
