@@ -233,12 +233,11 @@ func (s *mcpCase) drive(m *mcpWire) error {
 			if !slices.Contains(m.log.Tools, spec.Name) {
 				return fmt.Errorf("tool %q was not discovered", spec.Name)
 			}
-			budget := maxFrame
-			arguments, err := s.expand(step.Arguments, &budget, true)
+			arguments, err := step.arguments(s.values, s.w.argumentPath)
 			if err != nil {
 				return err
 			}
-			result, err := m.exchange("tools/call", map[string]any{"name": spec.Name, "arguments": arguments})
+			result, err := m.exchange(MCPExchange{Method: "tools/call", Tool: spec.Name}, arguments)
 			prefix := fmt.Sprintf("steps/%d/", i+1)
 			if verifyErr := s.w.verify(); verifyErr != nil {
 				return errors.Join(err, verifyErr)
@@ -255,7 +254,7 @@ func (s *mcpCase) drive(m *mcpWire) error {
 				return fmt.Errorf("MCP aggregate byte limit exceeded")
 			}
 			x := m.log.Exchanges[len(m.log.Exchanges)-1]
-			if err := s.grade(m.ctx, prefix, step, observed, result, x); err != nil {
+			if err := s.grade(m.ctx, observed, result, x, len(s.result.Differences) == 0); err != nil {
 				return err
 			}
 			if len(s.result.Differences) > 0 {
@@ -316,48 +315,68 @@ func workspaceFile(root *os.Root, path string, data []byte, replace bool) error 
 	return nil
 }
 
-func (s *mcpCase) expand(v any, budget *int, root bool) (any, error) {
-	switch value := v.(type) {
-	case map[string]any:
-		if name, ok := value["ref"].(string); ok && !root {
-			raw, ok := s.values[name]
-			if !ok {
-				return nil, fmt.Errorf("unresolved capture %q", name)
-			}
-			*budget -= len(raw)
-			if *budget < 0 {
-				return nil, fmt.Errorf("argument expansion limit exceeded")
-			}
-			return raw, nil
-		}
-		if path, ok := value["path"].(string); ok && !root {
-			if err := workspaceFile(s.w.root, path, nil, false); err != nil {
-				return nil, fmt.Errorf("argument path %q: %w", path, err)
-			}
-			return filepath.Join(s.w.dir, path), nil
-		}
-		obj := make(map[string]any, len(value))
-		for k, item := range value {
-			out, err := s.expand(item, budget, false)
-			if err != nil {
-				return nil, err
-			}
-			obj[k] = out
-		}
-		return obj, nil
-	case []any:
-		arr := make([]any, len(value))
-		for i, item := range value {
-			out, err := s.expand(item, budget, false)
-			if err != nil {
-				return nil, err
-			}
-			arr[i] = out
-		}
-		return arr, nil
-	default:
-		return v, nil
+func (w *workspace) argumentPath(path string) (string, error) {
+	if err := workspaceFile(w.root, path, nil, false); err != nil {
+		return "", fmt.Errorf("argument path %q: %w", path, err)
 	}
+	return filepath.Join(w.dir, path), nil
+}
+
+var errUnresolvedCapture = errors.New("unresolved capture")
+
+func (s suiteStep) arguments(values map[string]jsontext.Value, resolvePath func(string) (string, error)) (map[string]any, error) {
+	budget := maxFrame
+	var expand func(any, bool) (any, error)
+	expand = func(v any, root bool) (any, error) {
+		switch value := v.(type) {
+		case map[string]any:
+			if name, ok := value["ref"].(string); ok && !root {
+				raw, ok := values[name]
+				if !ok {
+					return nil, fmt.Errorf("%w %q", errUnresolvedCapture, name)
+				}
+				budget -= len(raw)
+				if budget < 0 {
+					return nil, fmt.Errorf("argument expansion limit exceeded")
+				}
+				return raw, nil
+			}
+			if path, ok := value["path"].(string); ok && !root {
+				name, err := resolvePath(path)
+				budget -= len(name)
+				if budget < 0 {
+					return nil, fmt.Errorf("argument expansion limit exceeded")
+				}
+				return name, err
+			}
+			obj := make(map[string]any, len(value))
+			for k, item := range value {
+				out, err := expand(item, false)
+				if err != nil {
+					return nil, err
+				}
+				obj[k] = out
+			}
+			return obj, nil
+		case []any:
+			arr := make([]any, len(value))
+			for i, item := range value {
+				out, err := expand(item, false)
+				if err != nil {
+					return nil, err
+				}
+				arr[i] = out
+			}
+			return arr, nil
+		default:
+			return v, nil
+		}
+	}
+	out, err := expand(s.Arguments, true)
+	if err != nil {
+		return nil, err
+	}
+	return out.(map[string]any), nil
 }
 
 func (x MCPExchange) replyComparison(want StepRequirement) (field string, expected, actual any) {
@@ -377,10 +396,12 @@ func (c stepCapture) sourceEvidence() Evidence {
 	return evidence("json", []byte(strconv.Quote(string(*c.From))))
 }
 
-func (s *mcpCase) grade(ctx context.Context, prefix string, step suiteStep, out *MCPStep, result map[string]any, x MCPExchange) error {
+func (s *mcpCase) grade(ctx context.Context, out *MCPStep, result map[string]any, x MCPExchange, filesPassed bool) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
+	step := s.c.sequence[out.Index-1]
+	prefix := fmt.Sprintf("steps/%d/", out.Index)
 	want := step.Expect
 	compare := func(field string, expect, got any, found bool) error {
 		a, err := json.Marshal(expect, json.Deterministic(true))
@@ -399,7 +420,7 @@ func (s *mcpCase) grade(ctx context.Context, prefix string, step suiteStep, out 
 		return nil
 	}
 	field, expected, actual := x.replyComparison(s.c.Steps[out.Index-1])
-	if err := compare(field, expected, actual, true); err != nil || field != "isError" {
+	if err := compare(field, expected, actual, true); err != nil || field != "isError" || result == nil {
 		return err
 	}
 	for _, p := range slices.Sorted(maps.Keys(want.Values)) {
@@ -435,7 +456,7 @@ func (s *mcpCase) grade(ctx context.Context, prefix string, step suiteStep, out 
 			s.result.Differences = append(s.result.Differences, Difference{prefix + "match" + string(p), evidence("pattern", []byte(want.Match[p])), actual})
 		}
 	}
-	if len(s.result.Differences) != 0 {
+	if !filesPassed || len(s.result.Differences) != 0 {
 		return nil
 	}
 	for _, name := range slices.Sorted(maps.Keys(step.Capture)) {

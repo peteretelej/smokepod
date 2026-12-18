@@ -2,6 +2,8 @@ package smokepod
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"maps"
 	"math"
@@ -141,44 +143,125 @@ func (e *Evidence) hasJSON(limit int) bool {
 	return e.hasBytes("json") && e.Bytes > 0 && e.Bytes <= limit
 }
 
-// Only complete previews can go back through the wire decoder.
-func (x MCPExchange) validFrames() bool {
-	if !x.Request.hasJSON(maxFrame) || !x.Reply.hasJSON(maxFrame) {
-		return false
+func (e *Evidence) matchesMessage(msg map[string]any) bool {
+	raw, err := marshalMessage(msg)
+	return err == nil && e != nil && *e == evidence("json", raw)
+}
+
+func (x MCPExchange) requestParams() (map[string]any, bool) {
+	raw, err := strconv.Unquote(x.Request.Preview)
+	if err != nil {
+		return nil, false
 	}
-	if x.Request.Bytes <= previewBytes {
-		raw, err := strconv.Unquote(x.Request.Preview)
-		if err != nil {
-			return false
-		}
-		msg, err := decodeFrame([]byte(raw))
-		id, ok := rpcInteger(msg["id"])
-		params, object := msg["params"].(map[string]any)
-		_, result := msg["result"]
-		_, failure := msg["error"]
-		if err != nil || !ok || id != x.ID || msg["method"] != x.Method || !object || result || failure {
-			return false
-		}
-		if x.Method == "tools/call" {
-			if _, ok := params["arguments"].(map[string]any); !ok || params["name"] != x.Tool {
-				return false
-			}
-		}
+	msg, err := decodeFrame([]byte(raw))
+	params, ok := msg["params"].(map[string]any)
+	if x.Method == "tools/call" {
+		params, ok = params["arguments"].(map[string]any)
 	}
+	return params, err == nil && ok && x.Request.matchesMessage(x.request(params))
+}
+
+// A truncated reply has no decodable result. The exchange still records
+// the reply kind and any protocol error code.
+func (x MCPExchange) replyResult() (map[string]any, bool) {
 	if x.Reply.Bytes > previewBytes {
-		return true
+		return nil, true
 	}
 	raw, err := strconv.Unquote(x.Reply.Preview)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	msg, err := decodeFrame([]byte(raw))
 	if _, method := msg["method"]; err != nil || method {
-		return false
+		return nil, false
 	}
 	reply := MCPExchange{Method: x.Method, ID: x.ID}
-	_, err = reply.acceptReply(msg, []byte(raw))
-	return err == nil && reply.Kind == x.Kind && (reply.ErrorCode == nil || x.ErrorCode != nil && *reply.ErrorCode == *x.ErrorCode)
+	result, err := reply.acceptReply(msg, []byte(raw))
+	return result, err == nil && reply.Kind == x.Kind && (reply.ErrorCode == nil || x.ErrorCode != nil && *reply.ErrorCode == *x.ErrorCode)
+}
+
+// A complete discovery page can fit in a preview even when the enclosing
+// reply does not. Only consume a fully decoded result object.
+func (e Evidence) discoveryPage() map[string]any {
+	raw, err := strconv.Unquote(strings.TrimSuffix(e.Preview, "..."))
+	if err != nil {
+		return nil
+	}
+	d := jsontext.NewDecoder(strings.NewReader(raw))
+	if t, err := d.ReadToken(); err != nil || t.Kind() != jsontext.KindBeginObject {
+		return nil
+	}
+	for d.PeekKind() == jsontext.KindString {
+		key, err := d.ReadToken()
+		if err != nil {
+			return nil
+		}
+		if key.String() == "result" {
+			var page map[string]any
+			if json.UnmarshalDecode(d, &page, exactNumbers) != nil {
+				return nil
+			}
+			return page
+		}
+		if d.SkipValue() != nil {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (l MCPLaunch) validDiscovery(pageEnd int) bool {
+	init := l.Exchanges[0]
+	if !init.Request.matchesMessage(init.request(nil)) || !l.Initialized.matchesMessage(initializedNotification()) {
+		return false
+	}
+	result, ok := init.replyResult()
+	var negotiated MCPLaunch
+	if !ok || result != nil && (negotiated.negotiate(result) != nil || negotiated.Server != l.Server || negotiated.Version != l.Version) {
+		return false
+	}
+	discovery := newToolDiscovery()
+	complete := true
+	params := map[string]any{}
+	for i := 1; i < pageEnd; i++ {
+		x := l.Exchanges[i]
+		if params != nil {
+			if !x.Request.matchesMessage(x.request(params)) {
+				return false
+			}
+		} else if x.Request.Bytes <= previewBytes {
+			// A truncated page hid the cursor, but the next request can show it.
+			got, ok := x.requestParams()
+			cursor, _ := got["cursor"].(string)
+			if !ok || len(got) != 1 || cursor == "" || discovery.cursors[cursor] {
+				return false
+			}
+			discovery.cursors[cursor] = true
+		}
+		page, ok := x.replyResult()
+		if !ok {
+			return false
+		}
+		if page == nil {
+			page = x.Reply.discoveryPage()
+		}
+		if page == nil {
+			params = nil
+			complete = false
+			continue
+		}
+		cursor, err := discovery.page(page)
+		if err != nil || (cursor == "") != (i+1 == pageEnd) {
+			return false
+		}
+		params = map[string]any{"cursor": cursor}
+	}
+	for name := range discovery.names {
+		if !slices.Contains(l.Tools, name) {
+			return false
+		}
+	}
+	return !complete || len(l.Tools) == len(discovery.names)
 }
 
 func (r Report) validExit(code int, status string) bool {
@@ -285,7 +368,7 @@ func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool
 			launch.Pings < 0 || launch.Notifications < 0 || launch.Pings > maxFrames || launch.Notifications > maxFrames ||
 			len(launch.Tools) > maxTools || !slices.IsSorted(launch.Tools) ||
 			!launch.Stderr.hasBytes("bytes") || launch.Protocol != mcpVersion || launch.Server == "" || launch.Version == "" ||
-			!launch.Initialized.hasJSON(maxFrame) || len(launch.Tools) == 0 || len(launch.Exchanges) < 3 {
+			len(launch.Tools) == 0 || len(launch.Exchanges) < 3 {
 			return false
 		}
 		for j, name := range launch.Tools {
@@ -302,11 +385,14 @@ func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool
 		}
 		ids := map[int64]bool{}
 		for j, x := range launch.Exchanges {
-			if ids[x.ID] || x.ID < 0 || x.ID >= 1<<53 || !x.validFrames() ||
+			if ids[x.ID] || x.ID < 0 || x.ID >= 1<<53 || !x.Request.hasJSON(maxFrame) || !x.Reply.hasJSON(maxFrame) ||
 				(x.Kind == "error") != (x.ErrorCode != nil) || j < pageEnd && (x.Kind != "result" || x.Tool != "") {
 				return false
 			}
 			ids[x.ID] = true
+		}
+		if !launch.validDiscovery(pageEnd) {
+			return false
 		}
 		call := pageEnd
 		if step >= len(m.Steps) || (i > 0) != (m.Steps[step].Kind == "restart") {
@@ -334,6 +420,14 @@ func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool
 				x := launch.Exchanges[call]
 				if x.Method != "tools/call" || x.Tool != got.Name || !slices.Contains(launch.Tools, x.Tool) || (x.Kind != "result" && x.Kind != "toolError" && x.Kind != "error") {
 					return false
+				}
+				if _, ok := x.replyResult(); !ok {
+					return false
+				}
+				if x.Request.Bytes <= previewBytes {
+					if _, ok := x.requestParams(); !ok {
+						return false
+					}
 				}
 				call++
 				for path, rule := range want.Files {

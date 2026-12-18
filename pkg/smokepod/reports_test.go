@@ -232,3 +232,110 @@ func TestReportsMCP(t *testing.T) {
 		}
 	}
 }
+
+func TestReportsMCPExchanges(t *testing.T) {
+	peer := mcpTarget(t)
+	const steps = `
+	{"call":"echo","arguments":{"v":1},"expect":{"values":{"/content":[]}},"capture":{"items":{"from":"/content"}}},
+	{"restart":true},
+	{"call":"echo","arguments":{"v":{"ref":"items"}},"expect":{}},
+	{"call":"echo","arguments":{"v":{"path":"report"}},"expect":{}}`
+	dir := mcpFixture(t, "pressure", steps)
+	r, err := Check(t.Context(), CheckOptions{Suite: dir, Target: peer})
+	if err != nil || !r.Passed() {
+		t.Fatal(r, err)
+	}
+	suite, err := resolveSuite(dir, r.OS, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.validate(suite); err != nil {
+		t.Fatal(err)
+	}
+	raw := reportJSON(t, r)
+	test := func(name string, change func(*MCPSession), valid bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			var changed Report
+			if err := json.Unmarshal([]byte(raw), &changed); err != nil {
+				t.Fatal(err)
+			}
+			change(changed.Results[0].MCP)
+			if err := changed.validate(suite); (err == nil) != valid {
+				t.Fatalf("expected valid=%t, got %v", valid, err)
+			}
+		})
+	}
+	frame := func(format string, id int64) *Evidence {
+		e := evidence("json", []byte(fmt.Sprintf(format, id)))
+		return &e
+	}
+	test("truncated discovery page", func(m *MCPSession) {
+		page := &m.Launches[0].Exchanges[1]
+		page.Reply = frame(`{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"other","inputSchema":{"type":"object"},"description":"a tool on the first page"}],"nextCursor":"next"}}`, page.ID)
+	}, true)
+	test("initialized notification", func(m *MCPSession) {
+		m.Launches[0].Initialized = m.Launches[0].Exchanges[1].Request
+	}, false)
+	test("initialize request", func(m *MCPSession) {
+		m.Launches[0].Exchanges[0].Request.SHA256 = digest(nil)
+	}, false)
+	test("empty discovery", func(m *MCPSession) {
+		l := &m.Launches[0]
+		l.Exchanges = append(l.Exchanges[:2], l.Exchanges[3:]...)
+		page := &l.Exchanges[1]
+		page.Reply = frame(`{"jsonrpc":"2.0","id":%d,"result":{"tools":[]}}`, page.ID)
+	}, false)
+	test("changed last page", func(m *MCPSession) {
+		page := &m.Launches[0].Exchanges[2]
+		page.Reply = frame(`{"jsonrpc":"2.0","id":%d,"result":{"tools":[]}}`, page.ID)
+	}, false)
+	test("different cursor", func(m *MCPSession) {
+		page := &m.Launches[0].Exchanges[2]
+		page.Request = frame(`{"id":%d,"jsonrpc":"2.0","method":"tools/list","params":{"cursor":"other"}}`, page.ID)
+	}, false)
+	test("omitted cursor", func(m *MCPSession) {
+		page := &m.Launches[0].Exchanges[1]
+		page.Reply = frame(`{"jsonrpc":"2.0","id":%d,"result":{"tools":[]}}`, page.ID)
+	}, false)
+	test("literal argument", func(m *MCPSession) {
+		x := &m.Launches[0].Exchanges[3]
+		x.Request = frame(`{"id":%d,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"v":2},"name":"echo"}}`, x.ID)
+	}, false)
+	test("different first reply", func(m *MCPSession) {
+		x := &m.Launches[0].Exchanges[3]
+		x.Reply = frame(`{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"other"}]}}`, x.ID)
+	}, false)
+	test("changed capture", func(m *MCPSession) {
+		m.Steps[0].Captures["items"] = evidence("json", []byte(`"[]"`))
+	}, false)
+	test("untyped substitution", func(m *MCPSession) {
+		x := &m.Launches[1].Exchanges[3]
+		x.Request = frame(`{"id":%d,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"v":"[]"},"name":"echo"}}`, x.ID)
+	}, false)
+	test("other workspace", func(m *MCPSession) {
+		for i := range m.Launches {
+			m.Launches[i].Path = strings.Replace(m.Launches[i].Path, "smokepod-", "smokepod-other-", 1)
+		}
+	}, false)
+	t.Run("capture from truncated reply", func(t *testing.T) {
+		dir := mcpFixture(t, "", `
+		{"call":"echo","arguments":{"n":9007199254740993},"expect":{},"capture":{"n":{"from":"/structuredContent/n"}}},
+		{"call":"echo","arguments":{"v":{"ref":"n"}},"expect":{}}`)
+		r, err := Check(t.Context(), CheckOptions{Suite: dir, Target: peer})
+		if err != nil || !r.Passed() {
+			t.Fatal(r, err)
+		}
+		suite, err := resolveSuite(dir, r.OS, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.validate(suite); err != nil {
+			t.Fatal(err)
+		}
+		r.Results[0].MCP.Steps[0].Captures["n"] = evidence("json", []byte("9007199254740992"))
+		if r.validate(suite) == nil {
+			t.Fatal("accepted a request with a different numeric capture")
+		}
+	})
+}

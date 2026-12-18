@@ -2,11 +2,13 @@ package smokepod
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"reflect"
 	"regexp"
@@ -252,48 +254,117 @@ func (r CheckResult) consistent(c resolvedCase, target string) bool {
 			diffMatches(diffs, "stdout", evidence("bytes", c.Stdout), *r.Stdout) &&
 			diffMatches(diffs, "stderr", evidence("bytes", c.Stderr), *r.Stderr) && len(diffs) == 0
 	}
-	if !staged(r.MCP.Launches[0].Path) {
+	executable := r.MCP.Launches[0].Path
+	if !staged(executable) {
 		return false
 	}
+	if r.Platform == "windows" {
+		executable = strings.ReplaceAll(executable, "\\", "/")
+	}
+	work := path.Dir(path.Dir(executable)) + "/work/"
+	argumentPath := func(name string) (string, error) {
+		if r.Platform == "windows" {
+			return strings.ReplaceAll(work+name, "/", "\\"), nil
+		}
+		return work + name, nil
+	}
+	replay := mcpCase{c: c, values: map[string]jsontext.Value{}}
+	call := 0
 	for i, step := range r.MCP.Steps {
 		spec := c.sequence[i]
-		if step.Write != nil && *step.Write != evidence("file", spec.replacement) {
-			return false
-		}
-		for name, value := range step.Captures {
-			if _, ok := spec.Capture[name]; !ok || !value.hasJSON(maxCaptureBytes) {
+		switch step.Kind {
+		case "restart":
+			call = 0
+			continue
+		case "write":
+			if *step.Write != evidence("file", spec.replacement) {
 				return false
 			}
+			continue
 		}
+		// completeSession paired the steps and calls on each connection.
+		exchanges := r.MCP.Launches[step.Launch-1].Exchanges
+		for exchanges[call].Method != "tools/call" {
+			call++
+		}
+		x := exchanges[call]
+		call++
+		args, err := spec.arguments(replay.values, argumentPath)
+		if err != nil {
+			// Only a truncated capture can be unavailable here. Its request
+			// cannot fit in a complete preview either.
+			if !errors.Is(err, errUnresolvedCapture) || x.Request.Bytes <= previewBytes {
+				return false
+			}
+		} else if !x.Request.matchesMessage(x.request(args)) {
+			return false
+		}
+		before := len(diffs)
 		prefix := fmt.Sprintf("steps/%d/", i+1)
 		if !diffsMatchFiles(diffs, prefix, step.Files, spec.expected) {
 			return false
 		}
-	}
-	// Earlier calls must have passed. The last call can differ even when
-	// the only other differences were observed after shutdown.
-	last := len(r.MCP.Steps)
-	prefix := fmt.Sprintf("steps/%d/", last)
-	spec := c.sequence[last-1]
-	launch := r.MCP.Launches[len(r.MCP.Launches)-1]
-	x := launch.Exchanges[len(launch.Exchanges)-1]
-	field, expected, actual := x.replyComparison(c.Steps[last-1])
-	want, err := json.Marshal(expected, json.Deterministic(true))
-	if err != nil {
-		return false
-	}
-	got, err := json.Marshal(actual, json.Deterministic(true))
-	if err != nil || !diffMatches(diffs, prefix+field, evidence("json", want), evidence("json", got)) {
-		return false
-	}
-	if field != "isError" {
-		return len(diffs) == 0 && len(r.MCP.Steps[last-1].Captures) == 0
-	}
-	for field, d := range diffs {
-		suffix, ok := strings.CutPrefix(field, prefix)
-		if !ok || !validReplyDifference(spec, suffix, d) {
+		filesPassed := before == len(diffs)
+		result, ok := x.replyResult()
+		observed := MCPStep{Index: i + 1, Captures: map[string]Evidence{}}
+		replay.result.Differences = nil
+		if !ok || replay.grade(context.Background(), &observed, result, x, filesPassed) != nil {
 			return false
 		}
+		for _, d := range replay.result.Differences {
+			if !diffMatches(diffs, d.Field, d.Expected, d.Actual) {
+				return false
+			}
+		}
+		if result != nil || x.ErrorCode != nil || spec.Expect.ErrorCode != nil {
+			if !maps.Equal(observed.Captures, step.Captures) {
+				return false
+			}
+			continue
+		}
+		if !validPartialReply(spec, prefix, diffs, step, replay.values, filesPassed && len(replay.result.Differences) == 0) {
+			return false
+		}
+	}
+	return len(diffs) == 0
+}
+
+func validPartialReply(spec suiteStep, prefix string, diffs map[string]Difference, step MCPStep, values map[string]jsontext.Value, canCapture bool) bool {
+	failed := make(map[string]bool)
+	for field, d := range diffs {
+		suffix, ok := strings.CutPrefix(field, prefix)
+		if !ok {
+			continue
+		}
+		if !validReplyDifference(spec, suffix, d) {
+			return false
+		}
+		if name, ok := strings.CutPrefix(suffix, "capture/"); ok {
+			failed[name] = true
+		} else {
+			canCapture = false
+		}
+		delete(diffs, field)
+	}
+	if !canCapture {
+		return len(step.Captures) == 0 && len(failed) == 0
+	}
+	if len(step.Captures)+len(failed) != len(spec.Capture) {
+		return false
+	}
+	for name, value := range step.Captures {
+		if _, ok := spec.Capture[name]; !ok || failed[name] || !value.hasJSON(maxCaptureBytes) {
+			return false
+		}
+		if value.Bytes > previewBytes {
+			continue
+		}
+		raw, err := strconv.Unquote(value.Preview)
+		v := jsontext.Value(raw)
+		if err != nil || !v.IsValid() || v.Kind() == jsontext.KindNull {
+			return false
+		}
+		values[name] = v
 	}
 	return true
 }

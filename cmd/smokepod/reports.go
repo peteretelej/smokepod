@@ -40,13 +40,16 @@ func (x *exactRun) reportsCommand() *cli.Command {
 
 func renderReports(set smokepod.ReportSet) string {
 	var out strings.Builder
+	if len(set.Errors) != 0 {
+		for _, err := range set.Errors {
+			fmt.Fprintf(&out, "collection error %q\n", err)
+		}
+		return out.String()
+	}
 	for _, report := range set.Reports {
 		fmt.Fprintf(&out, "%s/%s target %s\n", report.OS, report.Arch, report.Target.SHA256)
 		x := exactRun{report: report}
 		out.WriteString(x.render("check"))
-	}
-	for _, err := range set.Errors {
-		fmt.Fprintf(&out, "collection error %q\n", err)
 	}
 	return out.String()
 }

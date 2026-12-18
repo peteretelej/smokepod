@@ -103,12 +103,16 @@ func requestID() int64 {
 	return int64(binary.BigEndian.Uint64(b[:]) & ((1 << 53) - 1))
 }
 
+func marshalMessage(msg map[string]any) ([]byte, error) {
+	msg["jsonrpc"] = "2.0"
+	return json.Marshal(msg, json.Deterministic(true))
+}
+
 func (m *mcpWire) send(msg map[string]any) (*Evidence, error) {
 	if err := context.Cause(m.ctx); err != nil {
 		return nil, err
 	}
-	msg["jsonrpc"] = "2.0"
-	data, err := json.Marshal(msg, json.Deterministic(true))
+	data, err := marshalMessage(msg)
 	if err != nil {
 		return nil, err
 	}
@@ -342,37 +346,46 @@ func (x *MCPExchange) acceptReply(msg map[string]any, line []byte) (map[string]a
 	return obj, nil
 }
 
-func (m *mcpWire) exchange(method string, params map[string]any) (map[string]any, error) {
+func initializedNotification() map[string]any {
+	return map[string]any{"method": "notifications/initialized"}
+}
+
+func (x MCPExchange) request(params map[string]any) map[string]any {
+	switch x.Method {
+	case "initialize":
+		params = map[string]any{"protocolVersion": mcpVersion, "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "smokepod", "version": "1"}}
+	case "tools/call":
+		params = map[string]any{"name": x.Tool, "arguments": params}
+	}
+	return map[string]any{"method": x.Method, "params": params, "id": x.ID}
+}
+
+func (m *mcpWire) exchange(request MCPExchange, params map[string]any) (map[string]any, error) {
 	if _, err := m.receive(nil, mcpReady); err != nil {
 		return nil, err
 	}
-	tool, _ := params["name"].(string)
-	id := requestID()
-	for slices.ContainsFunc(m.log.Exchanges, func(x MCPExchange) bool { return x.ID == id }) {
-		id = requestID()
+	request.ID = requestID()
+	for slices.ContainsFunc(m.log.Exchanges, func(x MCPExchange) bool { return x.ID == request.ID }) {
+		request.ID = requestID()
 	}
-	m.log.Exchanges = append(m.log.Exchanges, MCPExchange{ID: id, Method: method, Tool: tool})
+	m.log.Exchanges = append(m.log.Exchanges, request)
 	x := &m.log.Exchanges[len(m.log.Exchanges)-1]
 	var err error
-	x.Request, err = m.send(map[string]any{"method": method, "params": params, "id": x.ID})
+	x.Request, err = m.send(x.request(params))
 	if err != nil {
 		return nil, err
 	}
 	result, err := m.receive(x, mcpReady)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", method, err)
+		return nil, fmt.Errorf("%s: %w", x.Method, err)
 	}
-	if x.ErrorCode != nil && method != "tools/call" {
-		return nil, fmt.Errorf("%s returned JSON-RPC error %d", method, *x.ErrorCode)
+	if x.ErrorCode != nil && x.Method != "tools/call" {
+		return nil, fmt.Errorf("%s returned JSON-RPC error %d", x.Method, *x.ErrorCode)
 	}
 	return result, nil
 }
 
-func (m *mcpWire) initialize() error {
-	result, err := m.exchange("initialize", map[string]any{"protocolVersion": mcpVersion, "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "smokepod", "version": "1"}})
-	if err != nil {
-		return err
-	}
+func (l *MCPLaunch) negotiate(result map[string]any) error {
 	if result["protocolVersion"] != mcpVersion {
 		return fmt.Errorf("unsupported MCP version, require %s", mcpVersion)
 	}
@@ -386,44 +399,74 @@ func (m *mcpWire) initialize() error {
 	if name == "" || version == "" {
 		return fmt.Errorf("missing server name or version")
 	}
-	m.log.Protocol = mcpVersion
-	m.log.Server = suiteExcerpt(name, 128)
-	m.log.Version = suiteExcerpt(version, 128)
-	m.log.Initialized, err = m.send(map[string]any{"method": "notifications/initialized"})
+	l.Protocol = mcpVersion
+	l.Server = suiteExcerpt(name, 128)
+	l.Version = suiteExcerpt(version, 128)
+	return nil
+}
+
+type toolDiscovery struct {
+	names   map[string]bool
+	cursors map[string]bool
+}
+
+func newToolDiscovery() toolDiscovery {
+	return toolDiscovery{names: map[string]bool{}, cursors: map[string]bool{}}
+}
+
+func (d toolDiscovery) page(result map[string]any) (string, error) {
+	tools, ok := result["tools"].([]any)
+	if !ok || len(d.names)+len(tools) > maxTools {
+		return "", fmt.Errorf("malformed or oversized tool list")
+	}
+	for _, tool := range tools {
+		obj, _ := tool.(map[string]any)
+		name, _ := obj["name"].(string)
+		schema, _ := obj["inputSchema"].(map[string]any)
+		if name == "" || len(name) > 128 || d.names[name] || schema["type"] != "object" {
+			return "", fmt.Errorf("invalid or duplicate tool definition")
+		}
+		d.names[name] = true
+	}
+	token, more := result["nextCursor"]
+	if !more {
+		return "", nil
+	}
+	cursor, ok := token.(string)
+	if !ok || cursor == "" || d.cursors[cursor] {
+		return "", fmt.Errorf("invalid or repeated tools/list cursor")
+	}
+	d.cursors[cursor] = true
+	return cursor, nil
+}
+
+func (m *mcpWire) initialize() error {
+	result, err := m.exchange(MCPExchange{Method: "initialize"}, nil)
 	if err != nil {
 		return err
 	}
-	seen := map[string]bool{}
-	names := map[string]bool{}
+	if err := m.log.negotiate(result); err != nil {
+		return err
+	}
+	m.log.Initialized, err = m.send(initializedNotification())
+	if err != nil {
+		return err
+	}
+	discovery := newToolDiscovery()
 	params := map[string]any{}
 	for range maxPages {
-		result, err = m.exchange("tools/list", params)
+		result, err = m.exchange(MCPExchange{Method: "tools/list"}, params)
 		if err != nil {
 			return err
 		}
-		tools, ok := result["tools"].([]any)
-		if !ok || len(names)+len(tools) > maxTools {
-			return fmt.Errorf("malformed or oversized tool list")
+		cursor, err := discovery.page(result)
+		if err != nil {
+			return err
 		}
-		for _, tool := range tools {
-			obj, _ := tool.(map[string]any)
-			name, _ := obj["name"].(string)
-			schema, _ := obj["inputSchema"].(map[string]any)
-			if name == "" || len(name) > 128 || names[name] || schema["type"] != "object" {
-				return fmt.Errorf("invalid or duplicate tool definition")
-			}
-			names[name] = true
-		}
-		token, more := result["nextCursor"]
-		if !more {
-			m.log.Tools = slices.Sorted(maps.Keys(names))
+		if cursor == "" {
+			m.log.Tools = slices.Sorted(maps.Keys(discovery.names))
 			return nil
 		}
-		cursor, ok := token.(string)
-		if !ok || cursor == "" || seen[cursor] {
-			return fmt.Errorf("invalid or repeated tools/list cursor")
-		}
-		seen[cursor] = true
 		params["cursor"] = cursor
 	}
 	return fmt.Errorf("tools/list page limit exceeded")

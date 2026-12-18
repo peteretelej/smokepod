@@ -83,7 +83,7 @@ func TestCLI_ReportsIntegrity(t *testing.T) {
 		write(t, expected, fmt.Sprintf(`{"version":1,"runs":[{"os":%q,"arch":%q,"sha256":%q}]}`, r.OS, r.Arch, r.Target.SHA256))
 		return r
 	}
-	collect := func(t *testing.T, r smokepod.Report, code int) {
+	collect := func(t *testing.T, r smokepod.Report, code int) smokepod.ReportSet {
 		t.Helper()
 		data, err := json.Marshal(r)
 		if err != nil {
@@ -95,6 +95,7 @@ func TestCLI_ReportsIntegrity(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &set); err != nil || len(set.Reports) != 1 || len(set.Reports[0].Results) != len(r.Results) || (len(set.Errors) != 0) != (code == 3) {
 			t.Fatalf("lost report: %v, %s", err, out)
 		}
+		return set
 	}
 	t.Run("reused launch", func(t *testing.T) {
 		target := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "")
@@ -104,6 +105,26 @@ func TestCLI_ReportsIntegrity(t *testing.T) {
 		collect(t, r, 3)
 	})
 	peer := buildCheckCLI(t, "../../pkg/smokepod/testdata/mcp", "")
+	t.Run("missing response value", func(t *testing.T) {
+		r := check(t, peer, `{"id":"assert","input":{"mode":"pressure"},"steps":[
+			{"call":"echo","arguments":{},"expect":{"values":{"/content/0/text":"ok"}}}]}`, 1)
+		collect(t, r, 1)
+		r.Results[0].Status = "pass"
+		r.Results[0].Differences = []smokepod.Difference{}
+		collect(t, r, 3)
+	})
+	t.Run("invalid ID", func(t *testing.T) {
+		r := check(t, peer, `{"id":"argument","input":{"mode":"pressure"},"steps":[
+			{"call":"echo","arguments":{},"expect":{}}]}`, 0)
+		r.Results[0].ID += "\nextra line from invalid ID\x1b[0m"
+		if set := collect(t, r, 3); set.Reports[0].Results[0].ID != r.Results[0].ID {
+			t.Fatal("lost original ID")
+		}
+		out := runCheckCLI(t, exe, 3, "reports", "--suite", suite, "--expected", expected, "--report", path)
+		if !strings.HasPrefix(out, "collection error ") || strings.ContainsAny(strings.TrimSpace(out), "\r\n\x1b") {
+			t.Fatalf("unsafe diagnostic %q", out)
+		}
+	})
 	t.Run("protocol error", func(t *testing.T) {
 		r := check(t, peer, `{"id":"rpc","input":{"mode":"rpc","report":""},"steps":[
 			{"call":"echo","arguments":{},"expect":{"errorCode":-1}}]}`, 1)

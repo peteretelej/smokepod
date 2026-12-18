@@ -5,6 +5,10 @@ smokepod check --suite smoke --target ./myapp
 smokepod check --suite smoke --target ./myapp --case import.missing --json
 ```
 
+`check` and `draft` run on Linux, macOS and Windows. FreeBSD source
+builds include the existing transcript commands. Native checks and
+drafts reject unsupported hosts before launch.
+
 On Windows spell the executable name in full, for example `./myapp.exe`.
 Give an absolute path or a relative path with a directory. Smokepod never
 searches PATH or tries another extension. Omit `--case` to run every
@@ -445,16 +449,25 @@ file after the run invalidates that evidence.
 
 Each case needs its own staged executable path. A restart reuses the
 path within that session. The observed exit must fit the reporting
-platform, even on a mismatch. For MCP, the collector checks complete
-request and reply previews against their exchange and checks differences
-against the selected step. It rejects later steps after a failed
-checkpoint. Truncated previews cannot establish the omitted bytes.
+platform, even on a mismatch. For MCP, the collector checks initialization
+messages and reconciles complete discovery pages with the cursors and
+recorded tools. It rebuilds call requests from the selected arguments,
+available typed captures and workspace paths on the reporting platform.
+For each complete reply it repeats the response assertions and capture
+checks. Missing or altered differences invalidate the report, as do
+later steps after a failed checkpoint.
+
+The collector can compare a reconstructed request with its full digest
+even when the preview is short. When a discovery page, response or
+capture is incomplete, it can check only the available evidence.
 
 The expected document is limited to 1 MiB and 32 requests. Supply
 1 to 32 regular report files of at most 16 MiB each, 64 MiB combined.
 The JSON output has `version`, `reports` in input order and collection
 `errors`. A decodable partial run retains its completed results and its
-own errors. Keep the original files too. Exit 0 means every requested
+own errors. If collection fails, human output shows only escaped
+diagnostics. Use `--json` to inspect the retained evidence and keep
+the original files too. Exit 0 means every requested
 run passed, 1 means a complete set with mismatches, 2 indicates a bad
 request and 3 indicates missing, duplicate, invalid or incomplete
 evidence or a delivery failure.

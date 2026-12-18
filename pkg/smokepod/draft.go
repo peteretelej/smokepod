@@ -59,6 +59,9 @@ func Draft(ctx context.Context, opts DraftOptions) (Report, error) {
 }
 
 func draftSuite(opts DraftOptions) (*resolvedSuite, error) {
+	if !suitePlatform(runtime.GOOS) {
+		return nil, fmt.Errorf("draft is unsupported on %s", runtime.GOOS)
+	}
 	if !suiteLabel.MatchString(opts.Case) || (opts.Suite == "") != (opts.Args != nil) {
 		return nil, fmt.Errorf("provide a case ID and either a suite or literal arguments after --")
 	}
