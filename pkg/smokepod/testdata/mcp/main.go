@@ -198,6 +198,22 @@ func main() {
 {"jsonrpc":"2.0","method":"ping","id":42}
 `, req.ID)
 				checkPong("42")
+			case "split":
+				if len(req.Params.Arguments) == 2 {
+					fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}
+{"jsonrpc":"2.0","method":`, req.ID)
+				} else {
+					fmt.Println(`"notifications/tools/list_changed"}`)
+					reply(`{"content":[]}`)
+				}
+			case "reply-partial":
+				fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}
+{"jsonrpc":`, req.ID)
+				return
+			case "reply-overflow":
+				fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}
+{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"%s"}}
+`, req.ID, strings.Repeat("a", 1024))
 			case "pressure":
 				reply(`{"content":[]}`)
 				if len(req.Params.Arguments) == 2 {
@@ -226,6 +242,8 @@ func main() {
 				reply(`{"content":[{"type":"text","text":"id","_meta":7}]}`)
 			case "badannotations":
 				reply(`{"content":[{"type":"text","text":"id","annotations":false}]}`)
+			case "badpriority":
+				reply(`{"content":[{"type":"text","text":"id","annotations":{"priority":1.0000000000000001}}]}`)
 			case "oversized":
 				reply(fmt.Sprintf(`{"content":[],"x":"%s"}`, strings.Repeat("a", 1<<20)))
 			case "chatter":

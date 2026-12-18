@@ -180,7 +180,12 @@ It requires that revision and the tools capability, follows discovery
 cursors and reads interleaved messages even while writing a request.
 It answers pings with the original integer or string ID, including
 pings buffered with the last reply before restart or shutdown. One
-request is outstanding at a time. Invalid content metadata or notification
+request is outstanding at a time. A partial notification can finish
+after the next request. An unfinished line at EOF is a run error.
+Annotation priorities must be between 0 and 1 inclusive. A resource
+link size must be integral. For example, `42.0` and `42e0` are valid sizes
+and remain distinct for literal matching.
+Invalid content metadata or notification
 parameters, other server requests, unsupported versions, malformed messages,
 missing replies and nonzero shutdown are run errors.
 Server stderr is captured separately. A lost response can follow a
@@ -330,6 +335,8 @@ and an external deadline for untrusted workloads.
 The combined observation limit includes MCP stdout, stderr, immediate
 file checks and final file checks. An over-budget observation stops
 dependent steps and leaves partial evidence for the failed step.
+The report retains a complete reply received within the limit even
+if the next message is truncated or exceeds the limit.
 
 Unix uses a dedicated process group and checks for inheritable file
 descriptors. Keep other descriptors close-on-exec. Windows requires job

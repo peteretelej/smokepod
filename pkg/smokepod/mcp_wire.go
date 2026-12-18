@@ -14,6 +14,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 )
 
@@ -66,7 +67,7 @@ type mcpFrame struct {
 
 // The queue holds at most one connection's bounded input. Keep reading
 // while a large request or pong blocks the single writer.
-func readFrames(ctx context.Context, stdout io.Reader, out chan<- mcpFrame) error {
+func readFrames(ctx context.Context, stdout *mcpStream, out chan<- mcpFrame) error {
 	reader := bufio.NewReaderSize(stdout, maxFrame+1)
 	for n := 0; ; n++ {
 		if err := context.Cause(ctx); err != nil {
@@ -85,7 +86,11 @@ func readFrames(ctx context.Context, stdout io.Reader, out chan<- mcpFrame) erro
 		if n >= maxFrames {
 			return fmt.Errorf("MCP frame count exceeded")
 		}
-		out <- mcpFrame{data: bytes.Clone(line[:len(line)-1]), more: reader.Buffered() != 0}
+		data := bytes.Clone(line[:len(line)-1])
+		// Wait only for a buffered line or a pending read error. A partial
+		// notification may need the next request before it finishes.
+		buffered, _ := reader.Peek(reader.Buffered())
+		out <- mcpFrame{data: data, more: stdout.terminal || bytes.IndexByte(buffered, '\n') >= 0}
 	}
 }
 
@@ -223,10 +228,10 @@ func (m *mcpWire) receive(pending *MCPExchange, drain bool) (map[string]any, err
 	// request or closing stdin. After closing, drain to EOF.
 	for more := false; pending != nil || more || drain || len(m.out) != 0; {
 		frame, ok := <-m.out
-		if err := context.Cause(m.ctx); err != nil {
-			return nil, err
-		}
 		if !ok {
+			if err := context.Cause(m.ctx); err != nil {
+				return nil, err
+			}
 			if pending != nil {
 				return nil, fmt.Errorf("missing MCP reply: %w", io.EOF)
 			}
@@ -252,7 +257,9 @@ func (m *mcpWire) receive(pending *MCPExchange, drain bool) (map[string]any, err
 		}
 		pending = nil
 	}
-	return result, nil
+	// The reader can cancel after queuing a complete reply. Keep its
+	// evidence before returning the fault, without allowing another send.
+	return result, context.Cause(m.ctx)
 }
 
 func (m *mcpWire) serverMessage(msg map[string]any) error {
@@ -277,6 +284,10 @@ func (m *mcpWire) serverMessage(msg map[string]any) error {
 		return fmt.Errorf("unsupported server request or ID")
 	}
 	if _, err := m.send(map[string]any{"id": id, "result": map[string]any{}}); err != nil {
+		if context.Cause(m.ctx) != nil || atomic.LoadInt64(m.remaining) < 0 {
+			// A stream fault stops sends but a reply can be queued behind this ping.
+			return nil
+		}
 		return err
 	}
 	m.log.Pings++
@@ -434,6 +445,30 @@ func validateToolResult(result map[string]any) error {
 	return nil
 }
 
+// Compare the decimal point with the significant digits of an already
+// validated number. Avoid floating-point rounding and expanding exponents.
+func contentNumber(v any) (inUnitInterval, integral bool) {
+	raw, ok := v.(jsontext.Value)
+	if !ok {
+		return false, false
+	}
+	s, negative := strings.CutPrefix(string(raw), "-")
+	var exponent int64
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		// ParseInt saturates beyond 32 bits, well past any frame's digit count.
+		exponent, _ = strconv.ParseInt(s[i+1:], 10, 32)
+		s = s[:i]
+	}
+	whole, fraction, _ := strings.Cut(s, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		return true, true
+	}
+	point := int64(len(digits)-len(fraction)) + exponent
+	significant := strings.TrimRight(digits, "0")
+	return !negative && (point <= 0 || point == 1 && significant == "1"), point >= int64(len(significant))
+}
+
 func validContent(obj map[string]any) bool {
 	if !optionalField[map[string]any](obj, "_meta") || !optionalField[map[string]any](obj, "annotations") {
 		return false
@@ -449,9 +484,7 @@ func validContent(obj map[string]any) bool {
 			}
 		}
 		if priority, present := a["priority"]; present {
-			n, _ := priority.(jsontext.Value)
-			value, err := strconv.ParseFloat(string(n), 64)
-			if err != nil || value < 0 || value > 1 {
+			if valid, _ := contentNumber(priority); !valid {
 				return false
 			}
 		}
@@ -475,7 +508,8 @@ func validContent(obj map[string]any) bool {
 		name, _ := obj["name"].(string)
 		uri, _ := obj["uri"].(string)
 		size, present := obj["size"]
-		if !optionalField[[]any](obj, "icons") || present && !integerToken(size) {
+		_, integral := contentNumber(size)
+		if !optionalField[[]any](obj, "icons") || present && !integral {
 			return false
 		}
 		icons, _ := obj["icons"].([]any)

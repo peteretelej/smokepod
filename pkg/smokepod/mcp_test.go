@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -141,7 +142,7 @@ func TestMCPPreflight(t *testing.T) {
 
 func TestMCPProtocol(t *testing.T) {
 	exe := mcpTarget(t)
-	for _, mode := range strings.Fields("init version capability missing-tool duplicate-tool cycle pages string-id wrong-id stale double duplicate both badreq baderror badnotify emptylog malformed invalid-utf8 partial empty nonbool badcontent badmeta badannotations oversized chatter stderr-overflow badexit restart hardlink huge-capture drop block hangexit") {
+	for _, mode := range strings.Fields("init version capability missing-tool duplicate-tool cycle pages string-id wrong-id stale double duplicate both badreq baderror badnotify emptylog malformed invalid-utf8 partial reply-partial empty nonbool badcontent badmeta badannotations badpriority oversized chatter stderr-overflow badexit restart hardlink huge-capture drop block hangexit") {
 		t.Run(mode, func(t *testing.T) {
 			steps := echoStep
 			switch mode {
@@ -149,7 +150,7 @@ func TestMCPProtocol(t *testing.T) {
 				steps += `,{"restart":true},` + echoStep
 			case "hardlink":
 				steps += `,{"write":{"path":"report","value":"overwritten"}},` + echoStep
-			case "badmeta", "badannotations":
+			case "badmeta", "badannotations", "badpriority":
 				steps = `{"call":"echo","arguments":{},"expect":{},"capture":{"id":{"from":"/content/0/text"}}},{"call":"echo","arguments":{"id":{"ref":"id"}},"expect":{}}`
 			case "huge-capture":
 				steps = `{"call":"echo","arguments":{},"expect":{},"capture":{"large":{"from":"/content/0/text"}}},{"call":"echo","arguments":{"many":[` + strings.Repeat(`{"ref":"large"},`, 9) + `0]},"expect":{}}`
@@ -182,7 +183,14 @@ func TestMCPProtocol(t *testing.T) {
 			if (mode == "restart" || mode == "badexit") && !strings.Contains(err.Error(), "step 2") {
 				t.Fatal(err)
 			}
-			if mode == "badmeta" || mode == "badannotations" {
+			if mode == "reply-partial" {
+				l := p.MCP.Launches[0]
+				if !strings.Contains(err.Error(), "incomplete MCP frame") || len(l.Exchanges) != 4 || l.Notifications != 0 {
+					t.Fatalf("trailing frame: %v %+v", err, l)
+				}
+				checkEchoReply(t, l.Exchanges[3])
+			}
+			if mode == "badmeta" || mode == "badannotations" || mode == "badpriority" {
 				if !strings.Contains(err.Error(), "content block") || p.MCP.Unrun != 1 || len(p.MCP.Launches[0].Exchanges) != 4 || len(p.MCP.Steps[0].Captures) != 0 {
 					t.Fatalf("malformed content drove a later call: %v %+v", err, p.MCP)
 				}
@@ -220,9 +228,23 @@ func TestMCPMessageFields(t *testing.T) {
 	}{
 		{`"type":"text","text":"","annotations":{"priority":0.8,"audience":["user","assistant"]},"_meta":{},"extra":false`, true},
 		{`"type":"text","text":"","annotations":{"priority":false}`, false},
+		{`"type":"text","text":"","annotations":{"priority":0}`, true},
+		{`"type":"text","text":"","annotations":{"priority":1}`, true},
+		{`"type":"text","text":"","annotations":{"priority":10.0e-1}`, true},
+		{`"type":"text","text":"","annotations":{"priority":1.0000000000000001}`, false},
+		{`"type":"text","text":"","annotations":{"priority":-1e-99999999999}`, false},
+		{`"type":"text","text":"","annotations":{"priority":1e-99999999999}`, true},
 		{`"type":"image","data":"YQ==","mimeType":"image/png","annotations":{"audience":["other"]}`, false},
 		{`"type":"resource","resource":{"uri":"file:///x","text":"","_meta":null}`, false},
 		{`"type":"resource_link","uri":"file:///x","name":"x","icons":[{"src":"file:///i","sizes":[1]}]`, false},
+		{`"type":"resource_link","uri":"file:///x","name":"x","size":42`, true},
+		{`"type":"resource_link","uri":"file:///x","name":"x","size":42.0`, true},
+		{`"type":"resource_link","uri":"file:///x","name":"x","size":42e0`, true},
+		{`"type":"resource_link","uri":"file:///x","name":"x","size":4.2E+1`, true},
+		{`"type":"resource_link","uri":"file:///x","name":"x","size":42.5`, false},
+		{`"type":"resource_link","uri":"file:///x","name":"x","size":42.0000000000000001`, false},
+		{`"type":"resource_link","uri":"file:///x","name":"x","size":1e99999999999`, true},
+		{`"type":"resource_link","uri":"file:///x","name":"x","size":1e-99999999999`, false},
 	} {
 		msg, err := decodeFrame([]byte(`{"jsonrpc":"2.0","content":[{` + tc.body + `}]}`))
 		if err != nil || (validateToolResult(msg) == nil) != tc.valid {
@@ -253,12 +275,14 @@ func TestMCPMessageFields(t *testing.T) {
 
 func TestMCPInterleaved(t *testing.T) {
 	exe := mcpTarget(t)
-	for _, mode := range []string{"last-ping", "large-ping", "pressure"} {
+	for _, mode := range []string{"last-ping", "large-ping", "pressure", "split"} {
 		t.Run(mode, func(t *testing.T) {
 			steps := echoStep
 			switch mode {
 			case "last-ping":
 				steps += `,{"restart":true},` + echoStep
+			case "split":
+				steps += `,{"call":"echo","arguments":{"next":true},"expect":{}}`
 			case "pressure":
 				steps += `,{"call":"echo","arguments":{"large":"` + strings.Repeat("a", 512<<10) + `"},"expect":{}}`
 			}
@@ -267,10 +291,55 @@ func TestMCPInterleaved(t *testing.T) {
 				t.Fatal(err, r)
 			}
 			for _, l := range r.Results[0].MCP.Launches {
+				if mode == "split" && (l.Notifications != 1 || len(l.Exchanges) != 5 || *l.Exit != 0) {
+					t.Fatal(l)
+				}
 				if mode == "last-ping" && l.Pings != 1 || mode == "large-ping" && l.Pings != 2 || mode == "pressure" && l.Notifications != 1 {
 					t.Fatalf("pings %d, notifications %d", l.Pings, l.Notifications)
 				}
 			}
+		})
+	}
+}
+
+func checkEchoReply(t *testing.T, x MCPExchange) {
+	t.Helper()
+	line := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"content":[]}}`, x.ID)
+	if x.Kind != "result" || x.Reply == nil || *x.Reply != evidence("json", []byte(line)) {
+		t.Fatalf("lost complete reply: %+v", x)
+	}
+}
+
+func TestMCPTrailingFault(t *testing.T) {
+	const reply = `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}` + "\n"
+	const ping = `{"jsonrpc":"2.0","method":"ping","id":1}` + "\n"
+	const partial = `{"jsonrpc":"2.0","method":`
+	for _, mode := range []string{"combined", "separate", "stream", "eof", "ping"} {
+		t.Run(mode, func(t *testing.T) {
+			left := int64(len(reply))
+			stdout := &mcpStream{source: strings.NewReader(reply + partial), remaining: &left}
+			want := "byte limit"
+			switch mode {
+			case "separate":
+				stdout.source = io.MultiReader(strings.NewReader(reply), strings.NewReader(partial))
+			case "stream":
+				stdout.read, left = maxStreamBytes-left, maxObservedBytes
+			case "eof":
+				left, want = maxObservedBytes, "incomplete MCP frame"
+			case "ping":
+				stdout.source = strings.NewReader(ping + reply + partial)
+				left += int64(len(ping))
+			}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			frames := make(chan mcpFrame, maxFrames)
+			cancel(readFrames(ctx, stdout, frames))
+			close(frames)
+			wire := mcpWire{ctx: ctx, out: frames, log: &MCPLaunch{}, remaining: &left}
+			x := MCPExchange{Method: "tools/call", ID: 1}
+			if _, err := wire.receive(&x, false); err == nil || !strings.Contains(err.Error(), want) || wire.log.Notifications != 0 || wire.log.Pings != 0 {
+				t.Fatalf("trailing fault: %v %+v", err, wire.log)
+			}
+			checkEchoReply(t, x)
 		})
 	}
 }
@@ -282,9 +351,17 @@ func TestMCPObservationBudget(t *testing.T) {
 	}
 	const size = 4096
 	data := strings.Repeat("x", size)
-	for _, mode := range []string{"normal", "stderr"} {
+	for _, mode := range []string{"normal", "stderr", "reply-overflow"} {
 		t.Run(mode, func(t *testing.T) {
 			doc := fmt.Sprintf(`{"id":"limited","input":{"mode":%q,"report":%q},"steps":[{"call":"echo","arguments":{},"expect":{"files":{"report":%q}}},%s]}`, mode, data, data, echoStep)
+			remaining := int64(size)
+			switch mode {
+			case "stderr":
+				remaining += 1<<20 - size/2
+			case "reply-overflow":
+				doc = `{"id":"limited","input":{"mode":"reply-overflow"},"steps":[` + echoStep + "," + echoStep + "]}"
+				remaining = 1024
+			}
 			suite, err := resolveSuite(checkSuite(t, doc), runtime.GOOS, "")
 			if err != nil {
 				t.Fatal(err)
@@ -301,13 +378,12 @@ func TestMCPObservationBudget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			remaining := int64(size)
-			if mode == "stderr" {
-				remaining += 1<<20 - size/2
-			}
 			r, _, err := observeCase(t.Context(), w, target, c, &remaining)
 			if err == nil || !strings.Contains(err.Error(), "byte limit") || r.MCP.Unrun != 1 || len(r.MCP.Launches[0].Exchanges) != 4 || r.MCP.Launches[0].Exchanges[3].Reply == nil {
 				t.Fatalf("budget must stop before next call: %v %+v", err, r.MCP)
+			}
+			if mode == "reply-overflow" {
+				checkEchoReply(t, r.MCP.Launches[0].Exchanges[3])
 			}
 		})
 	}

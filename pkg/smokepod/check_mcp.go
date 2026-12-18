@@ -72,19 +72,23 @@ func observeMCP(ctx context.Context, w *workspace, target executable, c resolved
 }
 
 type mcpStream struct {
-	file      *os.File
+	source    io.Reader
 	remaining *int64
 	read      int64
+	terminal  bool
 }
 
 // Both read pumps and live file checkpoints spend the same run allowance.
 func (r *mcpStream) Read(p []byte) (int, error) {
 	limit := min(maxStreamBytes-r.read, atomic.LoadInt64(r.remaining))
-	n, err := r.file.Read(p[:min(int64(len(p)), max(0, limit)+1)])
+	n, err := r.source.Read(p[:min(int64(len(p)), max(0, limit)+1)])
 	r.read += int64(n)
-	if atomic.AddInt64(r.remaining, -int64(n)) < 0 || r.read > maxStreamBytes {
-		return 0, fmt.Errorf("MCP stream or aggregate byte limit exceeded")
+	left := atomic.AddInt64(r.remaining, -int64(n))
+	if excess := max(-left, r.read-maxStreamBytes); n > 0 && excess > 0 {
+		// A complete reply can precede the offending byte in the same read.
+		n, err = max(0, n-int(excess)), fmt.Errorf("MCP stream or aggregate byte limit exceeded")
 	}
+	r.terminal = err != nil
 	return n, err
 }
 
@@ -121,7 +125,7 @@ func (s *mcpCase) connection(ctx context.Context, target, staged executable) (bo
 	wire := mcpWire{ctx: ctx, in: streams.parent[0], out: frames, log: launch, remaining: s.remaining}
 	done := make(chan error, 3)
 	go func() {
-		readErr := readFrames(ctx, &mcpStream{file: streams.parent[1], remaining: s.remaining}, frames)
+		readErr := readFrames(ctx, &mcpStream{source: streams.parent[1], remaining: s.remaining}, frames)
 		if readErr != nil {
 			cancel(readErr)
 		}
@@ -130,7 +134,7 @@ func (s *mcpCase) connection(ctx context.Context, target, staged executable) (bo
 	}()
 	var stderr []byte
 	go func() {
-		b, readErr := io.ReadAll(&mcpStream{file: streams.parent[2], remaining: s.remaining})
+		b, readErr := io.ReadAll(&mcpStream{source: streams.parent[2], remaining: s.remaining})
 		if readErr != nil {
 			readErr = fmt.Errorf("stderr: %w", readErr)
 			cancel(readErr)
