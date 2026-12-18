@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Smokepod suite",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "cases"],
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1024,
+      "items": { "$ref": "#/$defs/case" }
+    }
+  },
+  "$defs": {
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "not": { "pattern": "[^A-Za-z0-9._-]" }
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "not": { "pattern": "[^ -~]|[<>:\"\\\\|?*~]|(^|/)(/|$)|[ .](/|$)" }
+    },
+    "bytes": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file"],
+          "properties": { "file": { "$ref": "#/$defs/path" } }
+        }
+      ]
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "args"],
+      "properties": {
+        "id": { "$ref": "#/$defs/label" },
+        "variant": { "$ref": "#/$defs/label" },
+        "disabled": { "type": "boolean", "default": false },
+        "platforms": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": { "enum": ["linux", "windows", "darwin"] },
+          "default": ["linux", "windows", "darwin"]
+        },
+        "args": {
+          "type": "array",
+          "items": { "type": "string", "not": { "pattern": "\\u0000" } }
+        },
+        "stdin": { "$ref": "#/$defs/bytes", "default": "" },
+        "input": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/path" },
+          "additionalProperties": { "$ref": "#/$defs/bytes" },
+          "default": {}
+        },
+        "expect": { "$ref": "#/$defs/expect", "default": {} }
+      }
+    },
+    "expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exit": { "type": "integer", "minimum": 0, "maximum": 255, "default": 0 },
+        "stdout": { "$ref": "#/$defs/bytes", "default": "" },
+        "stderr": { "$ref": "#/$defs/bytes", "default": "" },
+        "files": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/path" },
+          "additionalProperties": {
+            "oneOf": [
+              { "$ref": "#/$defs/bytes" },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["absent"],
+                "properties": { "absent": { "const": true } }
+              }
+            ]
+          },
+          "default": {}
+        }
+      }
+    }
+  }
+}

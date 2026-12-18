@@ -20,6 +20,8 @@ How-to guides:
 
 Reference:
 
+- [reference/check.md](reference/check.md) covers JSON suites, exact bytes,
+  selection and file expectations
 - [reference/test-format.md](reference/test-format.md): the full
   `.test` file syntax: sections, commands, matching, directives
 - [reference/config-reference.md](reference/config-reference.md): all
