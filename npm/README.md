@@ -52,9 +52,8 @@ Keep `smokepod run smokepod.yaml` for existing Docker and Playwright jobs.
 
 ## More documentation
 
-- [JSON suites and reports](../docs/reference/check.md)
-- [Migration and rollback](../docs/migration.md)
-
+- [JSON suites and reports](https://github.com/peteretelej/smokepod/blob/main/docs/reference/check.md)
+- [Migration and rollback](https://github.com/peteretelej/smokepod/blob/main/docs/migration.md)
 - [Full documentation on GitHub](https://github.com/peteretelej/smokepod)
 - [Agent integration](https://github.com/peteretelej/smokepod/blob/main/docs/agent-integration.md) - guardrail skill, hook recipes, and an AGENTS.md contract
 - [Troubleshooting](https://github.com/peteretelej/smokepod/blob/main/docs/troubleshooting.md)
