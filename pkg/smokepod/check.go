@@ -44,16 +44,14 @@ func executeChecks(ctx context.Context, suite *resolvedSuite, path string) (repo
 	}
 	report.Target = target.TargetIdentity
 	work := make([]*workspace, 0, len(suite.Cases))
+	var cleanupBy time.Time
 	defer func() {
-		var firstError error
-		for _, w := range work {
-			if cleanupErr := w.cleanup(); cleanupErr != nil && firstError == nil {
-				firstError = cleanupErr
-			}
+		if cleanupBy.IsZero() {
+			cleanupBy = time.Now().Add(cleanupTimeout)
 		}
-		if firstError != nil {
-			report.issue("cleanup", firstError, nil, nil)
-			err = errors.Join(err, firstError)
+		if cleanupErr := cleanupWorkspaces(work, cleanupBy); cleanupErr != nil {
+			report.issue("cleanup", cleanupErr, nil, nil)
+			err = errors.Join(err, cleanupErr)
 		}
 		if err == nil && ctx.Err() != nil {
 			err = ctx.Err()
@@ -72,12 +70,14 @@ func executeChecks(ctx context.Context, suite *resolvedSuite, path string) (repo
 			return
 		}
 		w, stageErr := prepareWorkspace(ctx, c)
+		if w != nil {
+			work = append(work, w)
+		}
 		if stageErr != nil {
 			key := c.key()
 			report.issue("workspace", stageErr, &key, nil)
 			return report, last, stageErr
 		}
-		work = append(work, w)
 		if !validArguments(w.executablePath(target), c.Args) {
 			err = fmt.Errorf("arguments exceed the native command limit")
 			key := c.key()
@@ -100,7 +100,8 @@ func executeChecks(ctx context.Context, suite *resolvedSuite, path string) (repo
 		}
 		var result CheckResult
 		result, last, err = observeCase(ctx, work[0], target, c, &remaining)
-		cleanupErr := work[0].cleanup()
+		cleanupBy = time.Now().Add(cleanupTimeout)
+		cleanupErr := cleanupWorkspaces(work[:1], cleanupBy)
 		work = work[1:]
 		if cleanupErr != nil {
 			report.issue("cleanup", cleanupErr, &key, nil)
@@ -121,6 +122,7 @@ func executeChecks(ctx context.Context, suite *resolvedSuite, path string) (repo
 		if cleanupErr != nil {
 			return report, last, cleanupErr
 		}
+		cleanupBy = time.Time{}
 	}
 	return
 }
@@ -153,8 +155,7 @@ func observeCase(ctx context.Context, w *workspace, target executable, c resolve
 	// Cleanup and safe evidence after cancellation have their own small budget.
 	deadline := time.Now().Add(cleanupTimeout)
 	for _, path := range slices.Sorted(maps.Keys(c.Files)) {
-		if time.Now().After(deadline) {
-			err = errors.Join(err, fmt.Errorf("file inspection timeout"))
+		if !time.Now().Before(deadline) {
 			break
 		}
 		kind, data, fileErr := observeFile(w.root, path, min(maxReferenceBytes, max(0, *remaining)))
@@ -169,14 +170,23 @@ func observeCase(ctx context.Context, w *workspace, target executable, c resolve
 		}
 		result.Files[path] = *result.compare("files/"+path, want, c.Expected[path], kind, data)
 	}
-	if err == nil {
-		err = ctx.Err()
-	}
-	if err == nil {
-		result.Status = "pass"
-		if len(result.Differences) > 0 {
-			result.Status = "fail"
-		}
-	}
+	err = result.finish(ctx, deadline, err)
 	return result, got, err
+}
+
+func (r *CheckResult) finish(ctx context.Context, inspectionDeadline time.Time, err error) error {
+	if !time.Now().Before(inspectionDeadline) {
+		return errors.Join(err, fmt.Errorf("file inspection timeout: %w", context.DeadlineExceeded))
+	}
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.Status = "pass"
+	if len(r.Differences) > 0 {
+		r.Status = "fail"
+	}
+	return nil
 }

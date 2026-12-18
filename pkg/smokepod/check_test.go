@@ -249,6 +249,67 @@ func childPID(t *testing.T, stdout *Evidence) int {
 	return pid
 }
 
+func TestCheckCleanupDeadline(t *testing.T) {
+	temp := suiteTemp(t)
+	for _, key := range []string{"TMPDIR", "TEMP", "TMP"} {
+		t.Setenv(key, temp)
+	}
+	w, err := prepareWorkspace(t.Context(), resolvedCase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 257 {
+		suiteWrite(t, w.dir, fmt.Sprintf("nested/f%d", i), "saved")
+	}
+	sentinel := suiteWrite(t, temp, "outside/sentinel", "private")
+	if err := os.Symlink(filepath.Dir(sentinel), filepath.Join(w.dir, "alias")); err != nil && runtime.GOOS != "windows" {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	c := resolvedCase{SelectedCase: SelectedCase{Files: map[string]FileRequirement{"report": {}}}}
+	partial, err := prepareWorkspace(ctx, c)
+	if partial == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("preparation: %v", err)
+	}
+	work := []*workspace{w, partial}
+	if err := cleanupWorkspaces(work, time.Now()); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "cleanup incomplete") {
+		t.Fatalf("expired cleanup: %v", err)
+	}
+	for _, path := range []string{filepath.Join(w.dir, "nested", "f0"), partial.base} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cleanupWorkspaces(work, time.Now().Add(cleanupTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range work {
+		if _, err := os.Stat(dir.base); !os.IsNotExist(err) {
+			t.Fatalf("workspace left behind: %v", err)
+		}
+	}
+	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "private" {
+		t.Fatal("cleanup followed an external link")
+	}
+}
+
+func TestCheckFinalFileDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), caseTimeout)
+	defer cancel()
+	r := CheckResult{Observation: Observation{Files: make(map[string]Evidence)}}
+	b := []byte("saved")
+	deadline := time.Now()
+	r.Files["report"] = *r.compare("files/report", "file", b, "file", b)
+	err := r.finish(ctx, deadline, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || r.Status != "" || r.Files["report"].Bytes != len(b) {
+		t.Fatalf("final file: %+v, %v", r, err)
+	}
+	if err := r.finish(ctx, time.Now().Add(cleanupTimeout), nil); err != nil || r.Status != "pass" {
+		t.Fatalf("within deadline: %+v, %v", r, err)
+	}
+}
+
 func TestCheckPartialAndIntegrity(t *testing.T) {
 	target := checkTarget(t, "")
 	encoded, _ := json.Marshal(target)
@@ -265,6 +326,10 @@ func TestCheckPartialAndIntegrity(t *testing.T) {
 		t.Fatal(valid)
 	}
 	for _, alter := range []func(*Report){
+		func(r *Report) { r.References = nil },
+		func(r *Report) { r.Cases[0].Files = nil },
+		func(r *Report) { r.Results[0].Exit = new(513) },
+		func(r *Report) { r.Results[0].Exit = new(-1) },
 		func(r *Report) { r.Results[1] = r.Results[0] },
 		func(r *Report) { r.Results = r.Results[:1] },
 		func(r *Report) { r.Results[0].Launch = nil },
@@ -275,10 +340,11 @@ func TestCheckPartialAndIntegrity(t *testing.T) {
 		func(r *Report) { r.Errors = []ReportError{{Stage: "cleanup"}} },
 	} {
 		copy := valid
+		copy.Cases = slices.Clone(valid.Cases)
 		copy.Results = slices.Clone(valid.Results)
 		alter(&copy)
 		if copy.Passed() {
-			t.Fatal("incomplete evidence passed")
+			t.Error("incomplete evidence passed")
 		}
 	}
 }

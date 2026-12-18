@@ -139,24 +139,91 @@ type workspace struct {
 	info, original       os.FileInfo
 }
 
-func (w *workspace) cleanup() error {
-	start := time.Now()
-	var err error
-	if w.root != nil {
-		err = w.root.Close()
+func cleanupWorkspaces(work []*workspace, deadline time.Time) error {
+	var first error
+	for _, w := range work {
+		if w.root != nil {
+			first = errors.Join(first, w.root.Close())
+		}
+		if err := w.remove(deadline); err != nil && first == nil {
+			first = fmt.Errorf("workspace cleanup incomplete at %s: %w", suiteName(w.base), err)
+		}
+		if !time.Now().Before(deadline) {
+			return errors.Join(first, fmt.Errorf("workspace cleanup timeout: %w", context.DeadlineExceeded))
+		}
 	}
-	current, statErr := os.Lstat(w.base)
-	if statErr != nil || !os.SameFile(w.info, current) || suiteLink(current) {
-		return errors.Join(err, fmt.Errorf("workspace replaced"), statErr)
-	}
-	err = errors.Join(err, os.RemoveAll(w.base))
-	if time.Since(start) > cleanupTimeout {
-		err = errors.Join(err, fmt.Errorf("workspace cleanup timeout"))
-	}
-	return err
+	return first
 }
 
-func prepareWorkspace(ctx context.Context, c resolvedCase) (_ *workspace, err error) {
+func (w *workspace) remove(deadline time.Time) (err error) {
+	if !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	parent, err := os.OpenRoot(filepath.Dir(w.base))
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, parent.Close()) }()
+	name := filepath.Base(w.base)
+	current, err := parent.Lstat(name)
+	if err != nil || w.info == nil || !os.SameFile(w.info, current) || suiteLink(current) {
+		return errors.Join(fmt.Errorf("workspace replaced"), err)
+	}
+	if err := emptyWorkspace(parent, name, current, deadline); err != nil {
+		return err
+	}
+	if !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return parent.Remove(name)
+}
+
+func emptyWorkspace(parent *os.Root, name string, info os.FileInfo, deadline time.Time) (err error) {
+	root, err := suiteDirectory(parent, name, info)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+	// Deletions can reorder a directory. Reopen it for each bounded batch.
+	for time.Now().Before(deadline) {
+		dir, err := root.Open(".")
+		if err != nil {
+			return err
+		}
+		names, err := dir.Readdirnames(128)
+		if err == io.EOF {
+			return dir.Close()
+		}
+		if err = errors.Join(err, dir.Close()); err != nil {
+			return err
+		}
+		for _, child := range names {
+			if !time.Now().Before(deadline) {
+				return context.DeadlineExceeded
+			}
+			removeErr := root.Remove(child)
+			if removeErr == nil {
+				continue
+			}
+			entry, err := root.Lstat(child)
+			if err != nil || !entry.IsDir() || suiteLink(entry) {
+				return errors.Join(removeErr, err)
+			}
+			if err := emptyWorkspace(root, child, entry, deadline); err != nil {
+				return err
+			}
+			if !time.Now().Before(deadline) {
+				return context.DeadlineExceeded
+			}
+			if err := root.Remove(child); err != nil {
+				return err
+			}
+		}
+	}
+	return context.DeadlineExceeded
+}
+
+func prepareWorkspace(ctx context.Context, c resolvedCase) (w *workspace, err error) {
 	parent, err := filepath.EvalSymlinks(os.TempDir())
 	if err != nil {
 		return nil, err
@@ -169,46 +236,42 @@ func prepareWorkspace(ctx context.Context, c resolvedCase) (_ *workspace, err er
 	if err != nil {
 		return nil, err
 	}
-	w := &workspace{base: base, dir: filepath.Join(base, "work"), home: filepath.Join(base, "home"), tmp: filepath.Join(base, "tmp")}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, os.RemoveAll(base))
-		}
-	}()
+	// Return partially prepared work to the caller's shared cleanup budget.
+	w = &workspace{base: base, dir: filepath.Join(base, "work"), home: filepath.Join(base, "home"), tmp: filepath.Join(base, "tmp")}
 	w.info, err = os.Lstat(base)
 	if err != nil {
-		return nil, err
+		return w, err
 	}
 	for _, d := range []string{w.dir, w.home, w.tmp, filepath.Join(base, "probe")} {
 		if err = os.Mkdir(d, 0700); err != nil {
-			return nil, err
+			return w, err
 		}
 	}
 	root, err := os.OpenRoot(w.dir)
 	if err != nil {
-		return nil, err
+		return w, err
 	}
 	defer func() { err = errors.Join(err, root.Close()) }()
 	w.original, err = root.Lstat(".")
 	if err != nil {
-		return nil, err
+		return w, err
 	}
 	// Prove that all output paths can coexist without creating them in work.
 	probe, err := os.OpenRoot(filepath.Join(base, "probe"))
 	if err != nil {
-		return nil, err
+		return w, err
 	}
 	defer func() { err = errors.Join(err, probe.Close()) }()
 	for _, path := range slices.Sorted(maps.Keys(c.Files)) {
 		if err = ctx.Err(); err != nil {
-			return nil, err
+			return w, err
 		}
 		if err = writeExclusive(probe, path, nil); err != nil {
-			return nil, fmt.Errorf("file %s: %w", suiteName(path), err)
+			return w, fmt.Errorf("file %s: %w", suiteName(path), err)
 		}
 		if data, ok := c.Input[path]; ok {
 			if err = writeExclusive(root, path, data); err != nil {
-				return nil, err
+				return w, err
 			}
 		}
 	}

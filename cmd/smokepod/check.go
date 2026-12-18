@@ -10,19 +10,22 @@ import (
 	"os/signal"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/peteretelej/smokepod/pkg/smokepod"
 	"github.com/urfave/cli/v3"
 )
 
 type exactRun struct {
-	active bool
-	args   []string
-	opts   smokepod.CheckOptions
-	out    string
-	report smokepod.Report
+	active  bool
+	machine bool
+	args    []string
+	opts    smokepod.CheckOptions
+	out     string
+	report  smokepod.Report
 }
 
 func (x *exactRun) command(name string) *cli.Command {
@@ -46,19 +49,20 @@ func (x *exactRun) command(name string) *cli.Command {
 }
 
 func (x *exactRun) action(ctx context.Context, cmd *cli.Command) error {
+	x.machine = cmd.Bool("json")
 	if !x.active {
 		return fmt.Errorf("use smokepod %s directly", cmd.Name)
 	}
 	if cmd.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments (use -- for literal draft arguments)")
 	}
-	x.opts = smokepod.CheckOptions{Suite: cmd.String("suite"), Target: cmd.String("target"), Case: cmd.String("case")}
-	if cmd.IsSet("case") && x.opts.Case == "" {
+	if cmd.IsSet("case") && cmd.String("case") == "" {
 		return fmt.Errorf("--case must not be empty")
 	}
-	if cmd.IsSet("suite") && x.opts.Suite == "" {
+	if cmd.IsSet("suite") && cmd.String("suite") == "" {
 		return fmt.Errorf("--suite must not be empty")
 	}
+	x.opts = smokepod.CheckOptions{Suite: cmd.String("suite"), Target: cmd.String("target"), Case: cmd.String("case")}
 	var err error
 	if cmd.Name == "draft" {
 		x.out = cmd.String("out")
@@ -81,15 +85,29 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 			args = args[:i]
 		}
 	}
-	machine := slices.ContainsFunc(args[2:], func(s string) bool { return s == "--json" || strings.HasPrefix(s, "--json=") && s != "--json=false" })
+	x.machine = slices.ContainsFunc(args[2:], func(s string) bool {
+		name, value, _ := strings.Cut(s, "=")
+		if name != "--json" && name != "-json" {
+			return false
+		}
+		enabled, err := strconv.ParseBool(value)
+		return err != nil || enabled
+	})
 	var help bytes.Buffer
 	root.Writer = &help
 	root.ErrWriter = &help
 	root.ExitErrHandler = func(context.Context, *cli.Command, error) {}
 	err := root.Run(ctx, args)
+	// The child is gone. Restore termination during a blocked write, while
+	// keeping SIGPIPE diverted so a broken output channel returns code 3.
+	signal.Reset(os.Interrupt, syscall.SIGTERM)
+	if ctx.Err() != nil {
+		timer := time.AfterFunc(2*time.Second, func() { os.Exit(exitRuntimeError) })
+		defer timer.Stop()
+	}
 	code := exitSuccess
 	if x.report.Version == 0 {
-		if err == nil && !machine && help.Len() != 0 {
+		if err == nil && !x.machine && help.Len() != 0 {
 			return writeCheck(help.Bytes(), exitSuccess)
 		}
 		if err == nil {
@@ -106,7 +124,7 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 	} else if args[1] == "check" && !x.report.Passed() {
 		code = exitTestFailure
 	}
-	if machine {
+	if x.machine {
 		data, err := json.Marshal(x.report, json.Deterministic(true))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "cannot encode report:", err)

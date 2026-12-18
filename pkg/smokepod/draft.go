@@ -7,10 +7,13 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -32,7 +35,7 @@ func Draft(ctx context.Context, opts DraftOptions) (Report, error) {
 	if err != nil {
 		return InvalidCheck(err), &UsageError{err}
 	}
-	parent, name, err := draftParent(opts.Out, opts.Suite)
+	parent, name, err := draftParent(ctx, opts.Out, opts.Suite)
 	if err != nil {
 		return InvalidCheck(err), &UsageError{err}
 	}
@@ -80,7 +83,7 @@ func draftSuite(opts DraftOptions) (*resolvedSuite, error) {
 	return suite, nil
 }
 
-func draftParent(out, suite string) (*os.Root, string, error) {
+func draftParent(ctx context.Context, out, suite string) (*os.Root, string, error) {
 	path, err := localPath(out)
 	if err != nil {
 		return nil, "", err
@@ -126,18 +129,11 @@ func draftParent(out, suite string) (*os.Root, string, error) {
 				return nil, "", fmt.Errorf("cannot rule out existing suite or fixture store in %s", suiteName(cur))
 			}
 		}
+		if err := checkLegacyStore(ctx, cur, info); err != nil {
+			return nil, "", err
+		}
 		if cur == filepath.Dir(cur) {
 			break
-		}
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, "", err
-	}
-	for _, entry := range entries {
-		n := strings.ToLower(entry.Name())
-		if strings.HasSuffix(n, ".test") || strings.HasSuffix(n, ".fixture.json") {
-			return nil, "", fmt.Errorf("draft destination must be outside legacy stores")
 		}
 	}
 	if _, err := root.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
@@ -145,6 +141,36 @@ func draftParent(out, suite string) (*os.Root, string, error) {
 	}
 	parent, err := root.OpenRoot(".")
 	return parent, name, err
+}
+
+func checkLegacyStore(ctx context.Context, dir string, before os.FileInfo) error {
+	f, err := os.OpenFile(dir, suiteReadFlags, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(before, info) {
+		return fmt.Errorf("cannot verify draft parent %s", suiteName(dir))
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		names, err := f.Readdirnames(128)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			n := strings.ToLower(name)
+			if strings.HasSuffix(n, ".test") || strings.HasSuffix(n, ".fixture.json") {
+				return fmt.Errorf("draft destination must be outside legacy stores")
+			}
+		}
+	}
 }
 
 func (v suiteValue) MarshalJSON() ([]byte, error) {
@@ -162,34 +188,58 @@ func draftDocument(c resolvedCase, got capture) ([]byte, map[string][]byte, erro
 	if got.exit == nil || *got.exit < 0 || *got.exit > 255 {
 		return nil, nil, fmt.Errorf("native exit cannot be represented in a suite")
 	}
+	doc, refs, err := encodeDraft(c, got, false)
+	if err == nil && len(doc) > maxSuiteBytes {
+		return encodeDraft(c, got, true)
+	}
+	return doc, refs, err
+}
+
+func encodeDraft(c resolvedCase, got capture, compact bool) ([]byte, map[string][]byte, error) {
 	refs := make(map[string][]byte)
+	names := make(map[string]string)
 	value := func(data []byte) suiteValue {
 		if len(data) <= 1024 && utf8.Valid(data) && !strings.ContainsRune(string(data), 0) {
-			return suiteValue{text: string(data)}
+			v := suiteValue{text: string(data)}
+			if !compact {
+				return v
+			}
+			if b, err := v.MarshalJSON(); err == nil && len(b) <= len(`{"file":"bytes/0"}`) {
+				return v
+			}
 		}
-		name := "bytes/" + digest(data) + ".bin"
-		refs[name] = data
+		hash := digest(data)
+		name, ok := names[hash]
+		if !ok {
+			name = "bytes/" + hash + ".bin"
+			if compact {
+				name = fmt.Sprintf("bytes/%d", len(refs))
+			}
+			names[hash] = name
+			refs[name] = data
+		}
 		return suiteValue{file: name}
 	}
 	entry := suiteCase{ID: c.ID, Platforms: c.Platforms, Args: c.Args, Stdin: value(c.Stdin), Input: map[string]suiteValue{}}
 	if c.Variant != "" {
 		entry.Variant = &c.Variant
 	}
-	for path, b := range c.Input {
-		entry.Input[path] = value(b)
+	for _, path := range slices.Sorted(maps.Keys(c.Input)) {
+		entry.Input[path] = value(c.Input[path])
 	}
 	entry.Expect.Exit = *got.exit
 	entry.Expect.Stdout = value(got.stdout)
 	entry.Expect.Stderr = value(got.stderr)
 	entry.Expect.Files = map[string]suiteValue{}
-	for path, rule := range c.Files {
+	for _, path := range slices.Sorted(maps.Keys(c.Files)) {
+		rule := c.Files[path]
 		if rule.Absent {
 			entry.Expect.Files[path] = suiteValue{absent: true}
 		} else if !rule.Implicit {
 			entry.Expect.Files[path] = value(c.Expected[path])
 		}
 	}
-	doc, err := json.Marshal(suiteDocument{Version: 1, Cases: []suiteCase{entry}}, json.Deterministic(true), jsontext.WithIndent("  "))
+	doc, err := json.Marshal(suiteDocument{Version: 1, Cases: []suiteCase{entry}}, json.Deterministic(true), jsontext.WithIndent("  "), jsontext.Multiline(!compact))
 	return append(doc, '\n'), refs, err
 }
 

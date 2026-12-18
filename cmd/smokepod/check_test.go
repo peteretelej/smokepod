@@ -85,6 +85,9 @@ func TestCLI_Check(t *testing.T) {
 	if !machineCheck(t, cli, 0, append(base, "--json")...).Passed() {
 		t.Fatal("expected complete pass")
 	}
+	if out := runCheckCLI(t, cli, 2, append(base, "--case=")...); !strings.Contains(out, "--case must not be empty") || strings.Contains(out, "rerun:") {
+		t.Errorf("rejected selector: %s", out)
+	}
 	bad := []string{"check", "--suite", suite, "--target", broken, "--case", "import.missing"}
 	out := runCheckCLI(t, cli, 1, bad...)
 	for _, word := range []string{"fail import.missing", "files/report", "expected", `"saved\n"`, "observed", `""`, fmt.Sprintf("rerun: smokepod check --suite '%s' --target '%s' --case 'import.missing'", suite, broken)} {
@@ -113,6 +116,23 @@ func TestCLI_Check(t *testing.T) {
 	fault := machineCheck(t, cli, 3, "check", "--suite", suite, "--target", invalid, "--json")
 	if len(fault.Results) != 0 || fault.Errors[0].Case.ID != "import.missing" {
 		t.Fatal(fault)
+	}
+	flagSuite := filepath.Join(filepath.Dir(cli), "flag.json")
+	if err := os.WriteFile(flagSuite, []byte(`{"version":1,"cases":[{"id":"--json","args":[],"expect":{"exit":1}}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	selected := []string{"check", "--suite", flagSuite, "--target", good}
+	for _, flags := range [][]string{{"--case", "--json"}, {"--case=--json"}, {"--case=--json", "--json=0"}} {
+		out := runCheckCLI(t, cli, 1, append(selected, flags...)...)
+		if !strings.Contains(out, "rerun: smokepod check") || !strings.Contains(out, "--case '--json'") {
+			t.Errorf("missing filtered rerun for %q: %s", flags, out)
+		}
+	}
+	for _, flags := range [][]string{{"--case", "--json", "--json"}, {"--case=--json", "-json"}, {"--case=--json", "--json=1"}} {
+		r := machineCheck(t, cli, 1, append(selected, flags...)...)
+		if len(r.Results) != 1 || r.Results[0].ID != "--json" {
+			t.Fatal(r)
+		}
 	}
 }
 

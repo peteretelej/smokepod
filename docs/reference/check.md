@@ -9,6 +9,9 @@ On Windows spell the executable name in full, for example `./myapp.exe`.
 Give an absolute path or a relative path with a directory. Smokepod never
 searches PATH or tries another extension. Omit `--case` to run every
 enabled case for this platform. Empty and repeated selectors are invalid.
+An empty selector produces no rerun suggestion. An ID such as `--json`
+can be selected with `--case --json`. Add a separate `--json` flag to
+request machine output.
 
 Try the [working example](../../examples/check/) to see how a correct
 error message can accompany data loss. The [Go library](../library.md)
@@ -175,10 +178,17 @@ observations are run errors. Unlisted additions are ignored.
 
 The run has a two-minute deadline. Each case gets up to ten seconds
 within it. Process teardown, pipe drain and final file inspection each
-have a two-second allowance, including after cancellation. Workspace
-cleanup taking over two seconds also fails the run. Local filesystem
-operations must return for cleanup to finish. Use operating-system
-quotas and an external deadline for untrusted workloads.
+have a two-second allowance, including after cancellation. The last file
+comparison must finish within the inspection allowance. A late result
+retains partial evidence and fails the run.
+
+Workspace cleanup has two seconds per completed case. If a run stops
+early, all pending workspaces share the remaining cleanup allowance.
+This includes partially prepared workspaces if preflight fails. Cleanup
+checks the deadline between removals. On expiry it reports an error
+and may leave temporary directories for manual removal. Local filesystem
+operations must return for cleanup to finish. Use operating-system quotas
+and an external deadline for untrusted workloads.
 
 | Resource | Limit |
 | --- | --- |
@@ -217,10 +227,14 @@ cannot satisfy an expected exit.
 `--json` writes a single version 1 object on stdout, including on
 invocation errors. Check the process exit as well. A failed output
 channel can leave incomplete data.
+After child cleanup a termination signal can interrupt report delivery.
+If the command already received a cancellation signal, it allows up to
+two seconds to deliver the error report.
 
 - `os`, `arch`, `suiteDigest`, `planDigest`, `references` and `cases`
   identify the native selection. `target` carries the resolved path
-  and SHA-256 of the original.
+  and SHA-256 of the original. The `references` map and each selected
+  case's `files` map must be present even when empty.
 - `results` contains completed cases in order. Each has `id`, `variant`,
   `platform`, `status` (`pass` or `fail`), `launch` (staged path, PID and
   SHA-256), `exit`, `stdout`, `stderr`, `files` and `differences`.
@@ -244,8 +258,14 @@ smokepod draft --suite smoke --target ./myapp --case greet --out revised
 The first form passes everything after `--` literally. The second
 reuses the selected case and compares against its existing expectations,
 including referenced bytes. Choose a fresh directory under an existing
-parent outside your suite, targets and legacy stores. Each invocation
-creates a single editable `suite.json` and any necessary byte files.
+parent outside your suite, targets and legacy stores. Smokepod inspects
+each ancestor for suite and legacy markers, including `.test` and
+`.fixture.json` files. If it cannot inspect an ancestor, drafting stops
+before the target runs.
+
+Each invocation creates a single editable `suite.json` and any necessary
+byte files. When the formatted document exceeds 1 MiB, Smokepod tries
+compact JSON and shares external files for identical byte values.
 Smokepod validates the complete proposal and refuses to overwrite an
 existing destination. An exit outside 0 through 255 cannot be recorded.
 

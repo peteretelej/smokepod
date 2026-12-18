@@ -123,7 +123,7 @@ func (r Report) complete() error {
 	if r.Version != 1 || !suitePlatform(r.OS) || r.Arch == "" || len(r.SuiteDigest) != 64 || len(r.PlanDigest) != 64 || r.Target.Path == "" || len(r.Target.SHA256) != 64 {
 		return fmt.Errorf("incomplete report identity")
 	}
-	if r.Errors == nil || len(r.Errors) != 0 || len(r.Cases) == 0 || len(r.Results) != len(r.Cases) {
+	if r.References == nil || r.Errors == nil || len(r.Errors) != 0 || len(r.Cases) == 0 || len(r.Results) != len(r.Cases) {
 		return fmt.Errorf("incomplete selection")
 	}
 	seen := make(map[CaseKey]bool)
@@ -135,8 +135,11 @@ func (r Report) complete() error {
 		seen[c.key()] = true
 		if result.Launch == nil || result.Launch.PID <= 0 || result.Launch.Path == "" || result.Launch.SHA256 != r.Target.SHA256 ||
 			result.Exit == nil || result.Signal != "" || !result.Stdout.hasBytes("bytes") || !result.Stderr.hasBytes("bytes") ||
-			result.Files == nil || len(result.Files) != len(c.Files) || result.Differences == nil {
+			c.Files == nil || result.Files == nil || len(result.Files) != len(c.Files) || result.Differences == nil {
 			return fmt.Errorf("incomplete observation for %q", c.ID)
+		}
+		if result.Status == "pass" && (*result.Exit < 0 || *result.Exit > 255) {
+			return fmt.Errorf("inconsistent exit for %q", c.ID)
 		}
 		for path, req := range c.Files {
 			got := result.Files[path]
