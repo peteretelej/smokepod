@@ -82,6 +82,7 @@ def _details(report, status):
 
 
 def _check(metadata, cwd, work, cancel):
+    cwd = Path(cwd).resolve(strict=True)
     for name in ("smokepod_suite", "smokepod_target"):
         if not isinstance(metadata.get(name), str) or not metadata[name]:
             raise ValueError(f"set {name} explicitly")

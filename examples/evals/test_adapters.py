@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
@@ -20,7 +21,9 @@ REPO = ROOT.parents[1]
 EXT = ".exe" if os.name == "nt" else ""
 SUITE = ROOT / "demo" / "suite.json"
 
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "inspect"))
+import smokepod_eval
 from promptfoo.smokepod_assert import get_assert
 
 if importlib.util.find_spec("inspect_ai") is None:
@@ -121,6 +124,41 @@ class Adapters(unittest.TestCase):
             case = {"id": "rpc", "input": {"mode": mode, "report": ""}, "steps": [step]}
             suite.write_text(json.dumps({"version": 1, "cases": [case]}), encoding="utf-8")
             self.both(args, passed, detail)
+
+    def test_grade_resolves_linked_cwd(self):
+        real = self.directory / "linked_real"
+        real.mkdir()
+        (real / "suite.json").write_bytes(SUITE.read_bytes())
+        app = real / ("app" + EXT)
+        app.write_bytes(Path(self.app).read_bytes())
+        if os.name != "nt":
+            os.chmod(app, 0o700)
+        link = self.directory / "linked_cwd"
+        if os.name == "nt":
+            try:
+                os.symlink(real, link, target_is_directory=True)
+            except OSError:
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link), str(real)],
+                    check=True, capture_output=True,
+                )
+        else:
+            os.symlink(real, link)
+        self.addCleanup(
+            lambda: os.rmdir(link) if os.name == "nt" and os.path.lexists(link) else link.unlink(missing_ok=True)
+        )
+        passed, reason = smokepod_eval.grade(
+            {"smokepod_suite": "suite.json", "smokepod_target": "./app" + EXT},
+            link, Event(),
+        )
+        self.assertTrue(passed, reason)
+        self.assertIn("3", reason)
+        missing_ok, missing_reason = smokepod_eval.grade(
+            {"smokepod_suite": "suite.json", "smokepod_target": "./app" + EXT},
+            self.directory / "nonexistent_cwd", Event(),
+        )
+        self.assertFalse(missing_ok)
+        self.assertIn("smokepod:", missing_reason)
 
     def test_requires_explicit_inputs(self):
         self.both({}, False, "smokepod_suite")
