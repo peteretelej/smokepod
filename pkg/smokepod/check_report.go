@@ -400,6 +400,13 @@ func (r Report) validExit(code int, status string) bool {
 	return code >= 0 && int64(code) <= math.MaxUint32
 }
 
+func platformPathIdentity(platform, name string) string {
+	if platform == "windows" {
+		return strings.ToUpper(strings.ReplaceAll(name, "\\", "/"))
+	}
+	return name
+}
+
 func (r Report) complete() error {
 	if r.Version != 1 || !suitePlatform(r.OS) || r.Arch == "" || !sha256Token.MatchString(r.SuiteDigest) || !sha256Token.MatchString(r.PlanDigest) || r.Target.Path == "" || !sha256Token.MatchString(r.Target.SHA256) {
 		return fmt.Errorf("incomplete report identity")
@@ -433,10 +440,7 @@ func (r Report) complete() error {
 		} else {
 			observed += int64(result.Stdout.Bytes) + int64(result.Stderr.Bytes)
 		}
-		name := launch.Path
-		if r.OS == "windows" {
-			name = strings.ToUpper(strings.ReplaceAll(name, "\\", "/"))
-		}
+		name := platformPathIdentity(r.OS, launch.Path)
 		if staged[name] {
 			return fmt.Errorf("reused staged executable for %q", c.ID)
 		}

@@ -159,6 +159,25 @@ func ReadCheckReport(path string, opts CheckOptions) (Report, error) {
 	return r, r.validate(suite)
 }
 
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int64
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if int64(b.buf.Len())+int64(len(p)) > b.limit {
+		return 0, fmt.Errorf("encoded document exceeds byte limit")
+	}
+	return b.buf.Write(p)
+}
+
+const (
+	maxReportLaunches    = maxSuiteCases * maxSteps
+	maxReportSteps       = 2 * maxSuiteCases * maxSteps
+	maxReportExchanges   = 65536
+	maxReportDifferences = 65536
+)
+
 func readDocument(path string, limit int64, dst any) (int64, error) {
 	root, name, err := openLocalPath(path)
 	if err != nil {
@@ -170,6 +189,8 @@ func readDocument(path string, limit int64, dst any) (int64, error) {
 		return 0, err
 	}
 	n := int64(len(raw))
+	var keys [25]string
+	var totalLaunches, totalSteps, totalExchanges, totalDifferences int
 	dec := jsontext.NewDecoder(bytes.NewReader(raw))
 	for tokens := 0; ; tokens++ {
 		token, err := dec.ReadToken()
@@ -179,12 +200,64 @@ func readDocument(path string, limit int64, dst any) (int64, error) {
 		if err != nil {
 			return n, err
 		}
-		if token.Kind() == jsontext.KindNull || dec.StackDepth() > 24 || tokens >= 2<<20 {
+		depth := dec.StackDepth()
+		if token.Kind() == jsontext.KindNull || depth > 24 || tokens >= 2<<20 {
 			return n, fmt.Errorf("unexpected null or excessive document complexity")
 		}
-		if dec.StackDepth() >= 2 {
-			if k, size := dec.StackIndex(2); k == jsontext.KindBeginArray && size > maxSuiteCases {
-				return n, fmt.Errorf("too many entries in document")
+		if depth > 0 {
+			if k, size := dec.StackIndex(depth); k == jsontext.KindBeginObject && size%2 == 1 {
+				keys[depth] = token.String()
+			}
+		}
+		kind := token.Kind()
+		if kind == jsontext.KindEndObject || kind == jsontext.KindEndArray {
+			continue
+		}
+		parent := depth
+		if kind == jsontext.KindBeginObject || kind == jsontext.KindBeginArray {
+			parent = depth - 1
+		}
+		if parent >= 2 {
+			if k, size := dec.StackIndex(parent); k == jsontext.KindBeginArray {
+				field := keys[parent-1]
+				arrayLimit := maxSuiteCases
+				switch field {
+				case "runs":
+					arrayLimit = maxReports
+				case "launches", "steps", "captures":
+					arrayLimit = maxSteps
+				case "tools":
+					arrayLimit = maxTools
+				case "exchanges":
+					arrayLimit = maxFrames
+				case "differences":
+					arrayLimit = maxSuiteTokens / 2
+				}
+				if size > int64(arrayLimit) {
+					return n, fmt.Errorf("too many entries in document")
+				}
+				switch field {
+				case "launches":
+					totalLaunches++
+					if totalLaunches > maxReportLaunches {
+						return n, fmt.Errorf("too many entries in document")
+					}
+				case "steps":
+					totalSteps++
+					if totalSteps > maxReportSteps {
+						return n, fmt.Errorf("too many entries in document")
+					}
+				case "exchanges":
+					totalExchanges++
+					if totalExchanges > maxReportExchanges {
+						return n, fmt.Errorf("too many entries in document")
+					}
+				case "differences":
+					totalDifferences++
+					if totalDifferences > maxReportDifferences {
+						return n, fmt.Errorf("too many entries in document")
+					}
+				}
 			}
 		}
 	}
@@ -193,11 +266,11 @@ func readDocument(path string, limit int64, dst any) (int64, error) {
 	}
 	// Re-encoding detects omitted required zero values and explicitly empty
 	// optional fields. Preserve integer tokens, including large request IDs.
-	encoded, err := json.Marshal(dst)
-	if err != nil {
+	encoded := limitedBuffer{limit: n}
+	if err := json.MarshalWrite(&encoded, dst); err != nil {
 		return n, err
 	}
-	a, b := jsontext.Value(raw), jsontext.Value(encoded)
+	a, b := jsontext.Value(raw), jsontext.Value(encoded.buf.Bytes())
 	if a.Format(jsontext.ReorderRawObjects(true)) != nil || b.Format(jsontext.ReorderRawObjects(true)) != nil || !bytes.Equal(a, b) {
 		return n, fmt.Errorf("missing required field or noncanonical field value")
 	}
@@ -245,7 +318,9 @@ func (r CheckResult) consistent(c resolvedCase, target string) bool {
 			}
 			return path.IsAbs(name) && name == path.Clean(name) && !strings.ContainsRune(name, 0)
 		}
-		return absolute(nominated) && absolute(actual) && actual != nominated && strings.HasSuffix(actual, "/bin/"+path.Base(nominated)) &&
+		return absolute(nominated) && absolute(actual) &&
+			platformPathIdentity(r.Platform, actual) != platformPathIdentity(r.Platform, nominated) &&
+			strings.HasSuffix(actual, "/bin/"+path.Base(nominated)) &&
 			strings.HasPrefix(path.Base(path.Dir(path.Dir(actual))), "smokepod-")
 	}
 	if r.MCP == nil {

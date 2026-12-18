@@ -91,6 +91,15 @@ func TestReports(t *testing.T) {
 			t.Fatal("accepted the same staged executable for two cases")
 		}
 	})
+	t.Run("Windows case-only staged alias", func(t *testing.T) {
+		singleWin := platform("windows", "shared")
+		singleWin.Target.Path = `C:\TEMP\smokepod-shared\bin\app.exe`
+		singleWin.Results[0].Launch.Path = `c:\temp\smokepod-shared\bin\app.exe`
+		winReq := `{"version":1,"runs":[` + reportJSON(t, expectedRun{singleWin.OS, singleWin.Arch, singleWin.Target.SHA256, "shared"}) + `]}`
+		if s, err := validate(winReq, suiteWrite(t, store, "win-alias.json", reportJSON(t, singleWin))); err == nil || s.Passed() {
+			t.Fatalf("accepted Windows case-only staged alias: %v, %v", s, err)
+		}
+	})
 	t.Run("Linux exit range", func(t *testing.T) {
 		result := &linux.Results[0]
 		saved := *result
@@ -158,6 +167,25 @@ func TestReports(t *testing.T) {
 			}
 		})
 	}
+	t.Run("nested array bounds", func(t *testing.T) {
+		for name, doc := range map[string]string{
+			"launches":  `{"version":1,"os":"linux","arch":"amd64","results":[{"id":"c","variant":"","platform":"linux","mcp":{"launches":[` + strings.TrimSuffix(strings.Repeat("{},", maxSteps+1), ",") + `]}}]}`,
+			"steps":     `{"version":1,"os":"linux","arch":"amd64","results":[{"id":"c","variant":"","platform":"linux","mcp":{"steps":[` + strings.TrimSuffix(strings.Repeat("{},", maxSteps+1), ",") + `]}}]}`,
+			"exchanges": `{"version":1,"os":"linux","arch":"amd64","results":[{"id":"c","variant":"","platform":"linux","mcp":{"launches":[{"exchanges":[` + strings.TrimSuffix(strings.Repeat("{},", maxFrames+1), ",") + `]}]}}]}`,
+			"tools":     `{"version":1,"os":"linux","arch":"amd64","results":[{"id":"c","variant":"","platform":"linux","mcp":{"launches":[{"tools":[` + strings.TrimSuffix(strings.Repeat(`"t",`, maxTools+1), ",") + `]}]}}]}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				if _, err := validate(single, suiteWrite(t, store, "nested-"+name+".json", doc)); err == nil || !strings.Contains(err.Error(), "too many entries") {
+					t.Fatalf("%s: expected preflight cardinality rejection, got %v", name, err)
+				}
+			})
+		}
+		// Large malformed launches array must be rejected in the token pass before typed decoding.
+		huge := `{"version":1,"os":"linux","arch":"amd64","results":[{"id":"c","variant":"","platform":"linux","mcp":{"launches":[` + strings.TrimSuffix(strings.Repeat("{},", 100000), ",") + `]}}]} `
+		if _, err := validate(single, suiteWrite(t, store, "nested-huge.json", huge)); err == nil || !strings.Contains(err.Error(), "too many entries") {
+			t.Fatalf("huge launches: expected preflight cardinality rejection, got %v", err)
+		}
+	})
 	large := suiteWrite(t, store, "large.json", linuxJSON)
 	if err := os.Truncate(large, maxReportBytes+1); err != nil {
 		t.Fatal(err)
