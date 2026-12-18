@@ -61,6 +61,8 @@ func TestAction(t *testing.T) {
 		t.Fatalf("build %v: %s", err, data)
 	}
 	target := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "")
+	mcpPeer := buildCheckCLI(t, "../../pkg/smokepod/testdata/mcp", "")
+	mcpSuite := actionFile(t, "../../pkg/smokepod/testdata/mcp/suite.json")
 	old := buildCheckCLI(t, "./testdata/oldcli", "")
 	hash := func(name string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(actionFile(t, name)))) }
 	sha, oldSHA := hash(cli), hash(old)
@@ -99,6 +101,7 @@ func TestAction(t *testing.T) {
 	}
 	cases := []actionCase{
 		{"local", good, nil, 0, ""},
+		{"mcp", mcpSuite, map[string]string{"target": mcpPeer}, 0, ""},
 		{"download", good, map[string]string{"cli-path": ""}, 0, ""},
 		{"transport", good, map[string]string{"cli-path": ""}, 3, "Cannot download"},
 		{"bad hash", good, map[string]string{"cli-path": old}, 3, "SHA-256 mismatch"},
@@ -204,6 +207,20 @@ func TestAction(t *testing.T) {
 			}
 			if tc.name == "local" {
 				valid = actionFile(t, name)
+			}
+			if tc.name == "mcp" {
+				if len(r.Results) != 1 || r.Results[0].MCP == nil || len(r.Results[0].MCP.Launches) != 2 {
+					t.Fatalf("unexpected MCP action report: %+v", r)
+				}
+				expectedPath := filepath.Join(runner, "mcp-expected.json")
+				expectedDoc := fmt.Sprintf(`{"version":1,"runs":[{"os":%q,"arch":%q,"sha256":%q}]}`, r.OS, r.Arch, r.Target.SHA256)
+				if err := os.WriteFile(expectedPath, []byte(expectedDoc), 0600); err != nil {
+					t.Fatal(err)
+				}
+				set, err := smokepod.ValidateReports(smokepod.ReportOptions{Suite: suite, Expected: expectedPath, Reports: []string{name}})
+				if err != nil || !set.Passed() {
+					t.Fatalf("collector rejected MCP action report: %+v, %v", set, err)
+				}
 			}
 			if tc.name == "partial" && (len(r.Results) != 1 || len(r.Errors) == 0 || r.Errors[0].Partial == nil) {
 				t.Fatal("missing partial evidence")

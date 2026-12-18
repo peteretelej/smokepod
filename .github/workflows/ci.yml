@@ -56,6 +56,9 @@ jobs:
       linux: ${{ steps.targets.outputs.linux }}
       windows: ${{ steps.targets.outputs.windows }}
       darwin: ${{ steps.targets.outputs.darwin }}
+      mcp-linux: ${{ steps.targets.outputs.mcp-linux }}
+      mcp-windows: ${{ steps.targets.outputs.mcp-windows }}
+      mcp-darwin: ${{ steps.targets.outputs.mcp-darwin }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -80,14 +83,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir bundle
+          mkdir -p bundle/mcp
           cp -R examples/check bundle/suite
+          cp pkg/smokepod/testdata/mcp/suite.json bundle/mcp/suite.json
           for os in linux windows darwin; do
             arch=amd64
             if [[ "$os" == darwin ]]; then arch=arm64; fi
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -o "bundle/$os.exe" ./pkg/smokepod/testdata/check
             digest=$(sha256sum < "bundle/$os.exe")
             printf '%s=%s\n' "$os" "${digest%% *}" >> "$GITHUB_OUTPUT"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -o "bundle/mcp-$os.exe" ./pkg/smokepod/testdata/mcp
+            mcp_digest=$(sha256sum < "bundle/mcp-$os.exe")
+            printf 'mcp-%s=%s\n' "$os" "${mcp_digest%% *}" >> "$GITHUB_OUTPUT"
           done
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -118,9 +125,19 @@ jobs:
         with:
           name: native-inputs
           path: bundle
-      - name: Exercise native commands and MCP sessions
+      - name: Exercise native suites, commands, drafts and MCP sessions
         shell: bash
-        run: go test -short -race -p 1 -count=1 -v -run '^Test(Check|MCP|CLI_Check|CLI_MCP|Reports|CLI_Reports|Action)' ./pkg/smokepod ./cmd/smokepod
+        run: go test -short -race -p 1 -count=1 -v -run '^Test(Suite|Check|Draft|MCP|CLI_Check|CLI_Draft|CLI_MCP|Reports|CLI_Reports|Action)' ./pkg/smokepod ./cmd/smokepod
+
+      - name: Exercise eval adapters
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          py=python3
+          if [[ "$PLATFORM" == windows ]]; then py=python; fi
+          "$py" -B -m unittest -v examples/evals/test_adapters.py
 
       - name: Build the CLI and a deliberately faulty importer
         id: cli
@@ -129,7 +146,7 @@ jobs:
           PLATFORM: ${{ matrix.os }}
         run: |
           set -euo pipefail
-          chmod +x "bundle/$PLATFORM.exe"
+          chmod +x "bundle/$PLATFORM.exe" "bundle/mcp-$PLATFORM.exe"
           go build -o 'broken importer.exe' -ldflags='-X main.behavior=truncate' ./pkg/smokepod/testdata/check
           go build -o 'check cli.exe' -ldflags='-X github.com/peteretelej/smokepod/pkg/smokepod.Version=2.0.0-ci.1' ./cmd/smokepod
           digest=$(node -p "require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync('check cli.exe')).digest('hex')")
@@ -146,6 +163,17 @@ jobs:
           cli-version: 2.0.0-ci.1
           cli-sha256: ${{ steps.cli.outputs.sha256 }}
 
+      - name: Check the MCP session
+        id: mcp
+        uses: ./
+        with:
+          mode: check
+          suite: bundle/mcp
+          target: ./bundle/mcp-${{ matrix.os }}.exe
+          cli-path: ./check cli.exe
+          cli-version: 2.0.0-ci.1
+          cli-sha256: ${{ steps.cli.outputs.sha256 }}
+
       - name: Detect file loss
         id: negative
         uses: ./
@@ -158,34 +186,39 @@ jobs:
           cli-version: 2.0.0-ci.1
           cli-sha256: ${{ steps.cli.outputs.sha256 }}
 
-      - name: Require both outcomes and the exact mismatch
+      - name: Require check, MCP and negative outcomes
         if: always()
         shell: bash
         env:
           POSITIVE: ${{ steps.positive.outputs.report-path }}
+          MCP: ${{ steps.mcp.outputs.report-path }}
           NEGATIVE: ${{ steps.negative.outputs.report-path }}
           OK: ${{ steps.positive.outcome == 'success' && steps.positive.outputs.check-status == '0' }}
+          MCP_OK: ${{ steps.mcp.outcome == 'success' && steps.mcp.outputs.check-status == '0' }}
           CAUGHT: ${{ steps.negative.outcome == 'failure' && steps.negative.outputs.check-status == '1' }}
         run: |
           set -euo pipefail
-          [[ "$OK" == true && "$CAUGHT" == true ]]
+          [[ "$OK" == true && "$MCP_OK" == true && "$CAUGHT" == true ]]
           node <<'JS'
           const fs = require('node:fs')
           const path = require('node:path')
           const hash = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex')
-          function inspect(file, status, text) {
+          function inspect(file, id, status, text) {
             const report = JSON.parse(fs.readFileSync(file, 'utf8'))
             const summary = fs.readFileSync(path.join(path.dirname(file), 'summary.md'), 'utf8')
             const [result] = report.results
             if (report.version !== 1 || report.errors.length || report.results.length !== 1 ||
-                result.id !== 'import.missing' || result.status !== status || !summary.includes(text) ||
+                result.id !== id || result.status !== status || !summary.includes(text) ||
                 !summary.includes(report.target.sha256) || Buffer.byteLength(summary) >= 1048576)
               throw Error('Unexpected report or summary')
-            return result.differences
+            return result
           }
-          if (inspect(process.env.POSITIVE, 'pass', 'All selected cases passed').length)
+          if (inspect(process.env.POSITIVE, 'import.missing', 'pass', 'All selected cases passed').differences.length)
             throw Error('Unexpected mismatch')
-          const diffs = inspect(process.env.NEGATIVE, 'fail', 'fail import.missing')
+          const mcpResult = inspect(process.env.MCP, 'session.echo', 'pass', 'All selected cases passed')
+          if (mcpResult.differences.length || !mcpResult.mcp || mcpResult.mcp.launches.length !== 2)
+            throw Error('Unexpected MCP session evidence')
+          const diffs = inspect(process.env.NEGATIVE, 'import.missing', 'fail', 'fail import.missing').differences
           const [d] = diffs
           if (diffs.length !== 1 || d.field !== 'files/report' ||
               d.expected.sha256 !== hash('saved\n') || d.actual.sha256 !== hash('') ||
@@ -198,6 +231,12 @@ jobs:
         with:
           name: positive-${{ matrix.os }}
           path: ${{ steps.positive.outputs.report-path }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always() && steps.mcp.outputs.report-path != ''
+        with:
+          name: mcp-${{ matrix.os }}
+          path: ${{ steps.mcp.outputs.report-path }}
           if-no-files-found: error
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always() && steps.negative.outputs.report-path != ''
@@ -227,16 +266,25 @@ jobs:
           pattern: positive-*
           path: evidence
           merge-multiple: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: mcp-*
+          path: evidence
+          merge-multiple: false
       - name: Reconcile the three required selections
         shell: bash
         env:
           LINUX: ${{ needs.build.outputs.linux }}
           WINDOWS: ${{ needs.build.outputs.windows }}
           DARWIN: ${{ needs.build.outputs.darwin }}
+          MCP_LINUX: ${{ needs.build.outputs.mcp-linux }}
+          MCP_WINDOWS: ${{ needs.build.outputs.mcp-windows }}
+          MCP_DARWIN: ${{ needs.build.outputs.mcp-darwin }}
         run: |
           set -euo pipefail
           diff -qr examples/check bundle/suite
-          for sha in "$LINUX" "$WINDOWS" "$DARWIN"; do
+          diff -q pkg/smokepod/testdata/mcp/suite.json bundle/mcp/suite.json
+          for sha in "$LINUX" "$WINDOWS" "$DARWIN" "$MCP_LINUX" "$MCP_WINDOWS" "$MCP_DARWIN"; do
             [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
           done
           cat > expected.json <<JSON
@@ -246,16 +294,33 @@ jobs:
             {"os":"darwin","arch":"arm64","sha256":"$DARWIN"}
           ]}
           JSON
+          cat > mcp-expected.json <<JSON
+          {"version":1,"runs":[
+            {"os":"linux","arch":"amd64","sha256":"$MCP_LINUX"},
+            {"os":"windows","arch":"amd64","sha256":"$MCP_WINDOWS"},
+            {"os":"darwin","arch":"arm64","sha256":"$MCP_DARWIN"}
+          ]}
+          JSON
           go build -o collector ./cmd/smokepod
           ./collector reports --suite bundle/suite --expected expected.json \
             --report evidence/positive-linux/report.json \
             --report evidence/positive-windows/report.json \
             --report evidence/positive-darwin/report.json --json > reports.json
+          ./collector reports --suite bundle/mcp --expected mcp-expected.json \
+            --report evidence/mcp-linux/report.json \
+            --report evidence/mcp-windows/report.json \
+            --report evidence/mcp-darwin/report.json --json > mcp-reports.json
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always() && hashFiles('reports.json') != ''
         with:
           name: collected-reports
           path: reports.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always() && hashFiles('mcp-reports.json') != ''
+        with:
+          name: collected-mcp-reports
+          path: mcp-reports.json
           if-no-files-found: error
       - name: Require successful builds and native jobs
         if: always() && (needs.build.result != 'success' || needs.native.result != 'success')
