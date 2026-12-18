@@ -119,7 +119,19 @@ func (r *CheckResult) compare(field, wantKind string, want []byte, kind string, 
 }
 
 func (e *Evidence) hasBytes(kind string) bool {
-	return e != nil && e.Kind == kind && e.Bytes >= 0 && e.Bytes <= maxReferenceBytes && len(e.SHA256) == 64 && e.Preview != ""
+	if e == nil || e.Kind != kind || e.Bytes < 0 || e.Bytes > maxReferenceBytes || !sha256Token.MatchString(e.SHA256) || len(e.Preview) > 520 {
+		return false
+	}
+	preview := e.Preview
+	if e.Bytes > 128 {
+		var truncated bool
+		preview, truncated = strings.CutSuffix(preview, "...")
+		if !truncated {
+			return false
+		}
+	}
+	raw, err := strconv.Unquote(preview)
+	return err == nil && len(raw) == min(e.Bytes, 128) && strconv.QuoteToASCII(raw) == preview && (e.Bytes > 128 || digest([]byte(raw)) == e.SHA256)
 }
 
 func (e *Evidence) hasJSON(limit int) bool {
@@ -127,7 +139,7 @@ func (e *Evidence) hasJSON(limit int) bool {
 }
 
 func (r Report) complete() error {
-	if r.Version != 1 || !suitePlatform(r.OS) || r.Arch == "" || len(r.SuiteDigest) != 64 || len(r.PlanDigest) != 64 || r.Target.Path == "" || len(r.Target.SHA256) != 64 {
+	if r.Version != 1 || !suitePlatform(r.OS) || r.Arch == "" || !sha256Token.MatchString(r.SuiteDigest) || !sha256Token.MatchString(r.PlanDigest) || r.Target.Path == "" || !sha256Token.MatchString(r.Target.SHA256) {
 		return fmt.Errorf("incomplete report identity")
 	}
 	if r.References == nil || r.Errors == nil || len(r.Errors) != 0 || len(r.Cases) == 0 || len(r.Results) != len(r.Cases) {
@@ -197,9 +209,16 @@ func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool
 	step := 0
 	for i, launch := range m.Launches {
 		if launch.PID <= 0 || launch.Path == "" || launch.SHA256 != target.SHA256 || launch.Exit == nil || *launch.Exit != 0 || launch.Signal != "" ||
+			launch.Pings < 0 || launch.Notifications < 0 || launch.Pings > maxFrames || launch.Notifications > maxFrames ||
+			len(launch.Tools) > maxTools || !slices.IsSorted(launch.Tools) ||
 			!launch.Stderr.hasBytes("bytes") || launch.Protocol != mcpVersion || launch.Server == "" || launch.Version == "" ||
 			!launch.Initialized.hasJSON(maxFrame) || len(launch.Tools) == 0 || len(launch.Exchanges) < 3 {
 			return false
+		}
+		for j, name := range launch.Tools {
+			if name == "" || len(name) > 128 || j > 0 && launch.Tools[j-1] == name {
+				return false
+			}
 		}
 		pageEnd := 1
 		for pageEnd < len(launch.Exchanges) && launch.Exchanges[pageEnd].Method == "tools/list" {
@@ -211,7 +230,7 @@ func (r CheckResult) completeSession(c SelectedCase, target TargetIdentity) bool
 		ids := map[int64]bool{}
 		for j, x := range launch.Exchanges {
 			if ids[x.ID] || x.ID < 0 || x.ID >= 1<<53 || !x.Request.hasJSON(maxFrame) || !x.Reply.hasJSON(maxFrame) ||
-				(x.Kind == "error") != (x.ErrorCode != nil) || j < pageEnd && x.Kind != "result" {
+				(x.Kind == "error") != (x.ErrorCode != nil) || j < pageEnd && (x.Kind != "result" || x.Tool != "") {
 				return false
 			}
 			ids[x.ID] = true

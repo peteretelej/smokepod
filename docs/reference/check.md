@@ -398,6 +398,66 @@ lost reply when it can confirm the server has stopped.
 
 Treat report contents as untrusted data when presenting them in CI.
 
+## Validate a set of reports
+
+Declare the runs you require before collecting evidence. Supply an
+independently trusted suite and target SHA-256 digests from the build.
+For example, after building a Linux importer and before running it,
+save the expected selection separately.
+
+```sh
+set -eu
+sum=$(sha256sum < ./importer)
+printf '{"version":1,"runs":[{"os":"linux","arch":"amd64","sha256":"%s"}]}\n' \
+  "${sum%% *}" > expected.json
+```
+
+Run the check on the corresponding native host and keep the report,
+including when the command fails. Verify it on the collector.
+
+```sh
+smokepod check --suite smoke --target ./importer --json > linux.json
+smokepod reports --suite smoke --expected expected.json --report linux.json --json
+```
+
+For a matrix, add one object per required run to `runs` and repeat
+`--report` with each file path. A Linux-only request needs no other
+report. Each run has exactly these fields.
+
+| Field | Value |
+| --- | --- |
+| `os` | `linux`, `windows` or `darwin` |
+| `arch` | Native Go architecture for that OS, such as `amd64` or `arm64` |
+| `sha256` | 64 lowercase hex digits for the target executable |
+| `case` | Optional exact ID as passed to `check --case`. Omit for all eligible cases. |
+
+Use version 1, with no duplicate fields, empty filters, nulls or
+unknown members. Each OS, architecture, target digest and resolved
+selection must be unique. Two filenames for identical bytes do not
+distinguish runs. The collector resolves the same suite on behalf of
+each platform and checks the inventory, reference bytes, selected
+variants, launch evidence, required observations and result consistency.
+Keep the original file encodings and line endings. Changing an expected
+file after the run invalidates that evidence.
+
+The expected document is limited to 1 MiB and 32 requests. Supply
+1 to 32 regular report files of at most 16 MiB each, 64 MiB combined.
+The JSON output has `version`, `reports` in input order and collection
+`errors`. A decodable partial run retains its completed results and its
+own errors. Keep the original files too. Exit 0 means every requested
+run passed, 1 means a complete set with mismatches, 2 indicates a bad
+request and 3 indicates missing, duplicate, invalid or incomplete
+evidence or a delivery failure.
+
+Go callers use `smokepod.ValidateReports(smokepod.ReportOptions{Suite:
+"smoke", Expected: "expected.json", Reports: []string{"linux.json"}})`.
+Check the returned error before calling `set.Passed()`.
+
+Validation cannot authenticate a forged report or prove that a
+changed suite still asks the right questions. Collect the actual job
+outcomes independently. See the [Action reference](github-action.md)
+for the workflow and isolation boundary.
+
 ## Record an editable draft
 
 Draft supports literal commands only. Write MCP expectations by hand.

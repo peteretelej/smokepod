@@ -26,6 +26,7 @@ type exactRun struct {
 	opts    smokepod.CheckOptions
 	out     string
 	report  smokepod.Report
+	set     smokepod.ReportSet
 }
 
 func (x *exactRun) command(name string) *cli.Command {
@@ -98,16 +99,20 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 		defer timer.Stop()
 	}
 	code := exitSuccess
-	if x.report.Version == 0 {
+	if x.report.Version == 0 && x.set.Version == 0 {
 		cmd := root.Command(args[1])
 		x.machine = cmd.Bool("json") || earlyJSON(cmd, args[2:])
 		if err == nil && !x.machine && help.Len() != 0 {
 			return writeCheck(help.Bytes(), exitSuccess)
 		}
 		if err == nil {
-			err = fmt.Errorf("provide the check or draft flags without --help")
+			err = fmt.Errorf("provide the %s flags without --help", args[1])
 		}
-		x.report = smokepod.InvalidCheck(err)
+		if args[1] == "reports" {
+			x.set = smokepod.ReportSet{Version: 1, Errors: []string{err.Error()}}
+		} else {
+			x.report = smokepod.InvalidCheck(err)
+		}
 		code = exitConfigError
 	} else if err != nil {
 		code = exitRuntimeError
@@ -115,11 +120,18 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 		if errors.As(err, &usage) {
 			code = exitConfigError
 		}
-	} else if args[1] == "check" && !x.report.Passed() {
+	} else if args[1] == "check" && !x.report.Passed() || args[1] == "reports" && !x.set.Passed() {
 		code = exitTestFailure
 	}
+	if args[1] == "reports" && !x.machine {
+		return writeCheck([]byte(renderReports(x.set)), code)
+	}
 	if x.machine {
-		data, err := json.Marshal(x.report, json.Deterministic(true))
+		var output any = x.report
+		if args[1] == "reports" {
+			output = x.set
+		}
+		data, err := json.Marshal(output, json.Deterministic(true))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "cannot encode report:", err)
 			return exitRuntimeError
@@ -146,7 +158,7 @@ func earlyJSON(cmd *cli.Command, args []string) bool {
 			if err != nil || enabled {
 				return true
 			}
-		} else if _, ok := cmd.Value(name).(string); ok && !assigned {
+		} else if _, ok := cmd.Value(name).(string); (ok || cmd.Name == "reports" && name == "report") && !assigned {
 			i++
 		}
 	}

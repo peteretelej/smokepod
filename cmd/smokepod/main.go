@@ -32,7 +32,7 @@ const (
 func main() {
 	var exact exactRun
 	cmd := rootCommand(&exact)
-	if len(os.Args) > 1 && (os.Args[1] == "check" || os.Args[1] == "draft") {
+	if len(os.Args) > 1 && (os.Args[1] == "check" || os.Args[1] == "draft" || os.Args[1] == "reports") {
 		os.Exit(exact.run(cmd, os.Args))
 	}
 	if err := cmd.Run(context.Background(), os.Args); err != nil {
@@ -48,6 +48,8 @@ func rootCommand(exact *exactRun) *cli.Command {
 		Commands: []*cli.Command{
 			exact.command("check"),
 			exact.command("draft"),
+			exact.reportsCommand(),
+			summaryCommand(),
 			initCommand(),
 			runCommand(),
 			validateCommand(),
