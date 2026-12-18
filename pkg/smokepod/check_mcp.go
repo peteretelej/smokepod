@@ -233,7 +233,7 @@ func (s *mcpCase) drive(m *mcpWire) error {
 			if !slices.Contains(m.log.Tools, spec.Name) {
 				return fmt.Errorf("tool %q was not discovered", spec.Name)
 			}
-			arguments, err := step.arguments(s.values, s.w.argumentPath)
+			arguments, err := step.arguments(s.values, nil, s.w.argumentPath)
 			if err != nil {
 				return err
 			}
@@ -322,24 +322,27 @@ func (w *workspace) argumentPath(path string) (string, error) {
 	return filepath.Join(w.dir, path), nil
 }
 
-var errUnresolvedCapture = errors.New("unresolved capture")
-
-func (s suiteStep) arguments(values map[string]jsontext.Value, resolvePath func(string) (string, error)) (map[string]any, error) {
+func (s suiteStep) arguments(values map[string]jsontext.Value, truncated map[string]Evidence, resolvePath func(string) (string, error)) (map[string]any, error) {
 	budget := maxFrame
 	var expand func(any, bool) (any, error)
 	expand = func(v any, root bool) (any, error) {
 		switch value := v.(type) {
 		case map[string]any:
 			if name, ok := value["ref"].(string); ok && !root {
-				raw, ok := values[name]
-				if !ok {
-					return nil, fmt.Errorf("%w %q", errUnresolvedCapture, name)
+				var arg any
+				if raw, ok := values[name]; ok {
+					arg = raw
+					budget -= len(raw)
+				} else if partial, ok := truncated[name]; ok {
+					arg = partial
+					budget -= partial.Bytes
+				} else {
+					return nil, fmt.Errorf("unresolved capture %q", name)
 				}
-				budget -= len(raw)
 				if budget < 0 {
 					return nil, fmt.Errorf("argument expansion limit exceeded")
 				}
-				return raw, nil
+				return arg, nil
 			}
 			if path, ok := value["path"].(string); ok && !root {
 				name, err := resolvePath(path)

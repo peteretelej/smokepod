@@ -103,9 +103,9 @@ func requestID() int64 {
 	return int64(binary.BigEndian.Uint64(b[:]) & ((1 << 53) - 1))
 }
 
-func marshalMessage(msg map[string]any) ([]byte, error) {
+func marshalMessage(msg map[string]any, opts ...json.Options) ([]byte, error) {
 	msg["jsonrpc"] = "2.0"
-	return json.Marshal(msg, json.Deterministic(true))
+	return json.Marshal(msg, append(opts, json.Deterministic(true))...)
 }
 
 func (m *mcpWire) send(msg map[string]any) (*Evidence, error) {

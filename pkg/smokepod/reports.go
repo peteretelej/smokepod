@@ -269,6 +269,7 @@ func (r CheckResult) consistent(c resolvedCase, target string) bool {
 		return work + name, nil
 	}
 	replay := mcpCase{c: c, values: map[string]jsontext.Value{}}
+	truncated := make(map[string]Evidence)
 	call := 0
 	for i, step := range r.MCP.Steps {
 		spec := c.sequence[i]
@@ -289,14 +290,8 @@ func (r CheckResult) consistent(c resolvedCase, target string) bool {
 		}
 		x := exchanges[call]
 		call++
-		args, err := spec.arguments(replay.values, argumentPath)
-		if err != nil {
-			// Only a truncated capture can be unavailable here. Its request
-			// cannot fit in a complete preview either.
-			if !errors.Is(err, errUnresolvedCapture) || x.Request.Bytes <= previewBytes {
-				return false
-			}
-		} else if !x.Request.matchesMessage(x.request(args)) {
+		args, err := spec.arguments(replay.values, truncated, argumentPath)
+		if err != nil || !x.matchesCall(args) {
 			return false
 		}
 		before := len(diffs)
@@ -322,14 +317,46 @@ func (r CheckResult) consistent(c resolvedCase, target string) bool {
 			}
 			continue
 		}
-		if !validPartialReply(spec, prefix, diffs, step, replay.values, filesPassed && len(replay.result.Differences) == 0) {
+		if !validPartialReply(spec, prefix, diffs, step, replay.values, truncated, filesPassed && len(replay.result.Differences) == 0) {
 			return false
 		}
 	}
 	return len(diffs) == 0
 }
 
-func validPartialReply(spec suiteStep, prefix string, diffs map[string]Difference, step MCPStep, values map[string]jsontext.Value, canCapture bool) bool {
+func (x MCPExchange) matchesCall(args map[string]any) bool {
+	// Let the wire encoder locate the first truncated capture in argument
+	// order. Its preview covers the rest of the request preview. Every
+	// substitution, including repeated references, contributes to the size.
+	var start, extra int
+	var firstPreview string
+	partial := json.MarshalToFunc(func(e *jsontext.Encoder, value Evidence) error {
+		if err := e.WriteToken(jsontext.Null); err != nil {
+			return err
+		}
+		if extra == 0 {
+			start = int(e.OutputOffset()) - len("null")
+			firstPreview = value.Preview
+		}
+		extra += value.Bytes - len("null")
+		return nil
+	})
+	raw, err := marshalMessage(x.request(args), json.WithMarshalers(partial))
+	if err != nil || len(raw)+extra != x.Request.Bytes {
+		return false
+	}
+	if extra == 0 {
+		return *x.Request == evidence("json", raw)
+	}
+	capture, err := strconv.Unquote(strings.TrimSuffix(firstPreview, "..."))
+	if err != nil || len(capture) != previewBytes {
+		return false
+	}
+	prefix := string(raw[:min(start, previewBytes)]) + capture
+	return x.Request.Preview == strconv.QuoteToASCII(prefix[:previewBytes])+"..."
+}
+
+func validPartialReply(spec suiteStep, prefix string, diffs map[string]Difference, step MCPStep, values map[string]jsontext.Value, truncated map[string]Evidence, canCapture bool) bool {
 	failed := make(map[string]bool)
 	for field, d := range diffs {
 		suffix, ok := strings.CutPrefix(field, prefix)
@@ -357,6 +384,7 @@ func validPartialReply(spec suiteStep, prefix string, diffs map[string]Differenc
 			return false
 		}
 		if value.Bytes > previewBytes {
+			truncated[name] = value
 			continue
 		}
 		raw, err := strconv.Unquote(value.Preview)

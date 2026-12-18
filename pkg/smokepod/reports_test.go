@@ -233,6 +233,51 @@ func TestReportsMCP(t *testing.T) {
 	}
 }
 
+func TestReportsMCPTruncatedCapture(t *testing.T) {
+	steps := fmt.Sprintf(`
+	{"call":"echo","arguments":{"text":%q,"exact":%q},"expect":{},
+	 "capture":{"text":{"from":"/structuredContent/text"},"obj":{"from":"/structuredContent"},"exact":{"from":"/structuredContent/exact"}}},
+	{"restart":true},
+	{"call":"echo","arguments":{"a":1,"z":[{"ref":"text"},{"ref":"obj"},{"ref":"text"}]},"expect":{}},
+	{"call":"echo","arguments":{"a":{"path":"report"},"b":{"ref":"exact"},"z":{"ref":"obj"}},"expect":{}},
+	{"call":"echo","arguments":{"v":{"ref":"exact"}},"expect":{}}`,
+		strings.Repeat("é", previewBytes/2), strings.Repeat("p", previewBytes-2))
+	dir := mcpFixture(t, "", steps)
+	r, err := Check(t.Context(), CheckOptions{Suite: dir, Target: mcpTarget(t)})
+	if err != nil || !r.Passed() {
+		t.Fatal(r, err)
+	}
+	suite, err := resolveSuite(dir, r.OS, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.validate(suite); err != nil {
+		t.Fatal(err)
+	}
+	calls := r.Results[0].MCP.Launches[1].Exchanges[3:]
+	reject := func(name string, request *Evidence, change func(*Evidence)) {
+		t.Helper()
+		saved := *request
+		change(request)
+		if r.validate(suite) == nil {
+			t.Errorf("accepted changed %s", name)
+		}
+		*request = saved
+	}
+	reject("method", calls[0].Request, func(e *Evidence) {
+		e.Preview = strings.Replace(e.Preview, "tools/call", "initialize", 1)
+	})
+	reject("literal", calls[0].Request, func(e *Evidence) {
+		e.Preview = strings.Replace(e.Preview, `\"a\":1`, `\"a\":2`, 1)
+	})
+	reject("capture prefix", calls[0].Request, func(e *Evidence) {
+		e.Preview = strings.Replace(e.Preview, `\u00e9`, `\u00e8`, 1)
+	})
+	reject("length", calls[0].Request, func(e *Evidence) { e.Bytes++ })
+	reject("length after path", calls[1].Request, func(e *Evidence) { e.Bytes-- })
+	reject("digest of reconstructible call", calls[2].Request, func(e *Evidence) { e.SHA256 = digest(nil) })
+}
+
 func TestReportsMCPExchanges(t *testing.T) {
 	peer := mcpTarget(t)
 	const steps = `

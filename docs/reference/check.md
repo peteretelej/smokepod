@@ -457,9 +457,11 @@ For each complete reply it repeats the response assertions and capture
 checks. Missing or altered differences invalidate the report, as do
 later steps after a failed checkpoint.
 
-The collector can compare a reconstructed request with its full digest
-even when the preview is short. When a discovery page, response or
-capture is incomplete, it can check only the available evidence.
+The collector compares each reconstructed request with its full digest
+even when the preview is short. If a call uses a truncated capture, the
+collector checks the encoded request length and the first 128 bytes,
+including any visible part of that capture. It cannot verify omitted
+bytes of a capture, response or discovery page.
 
 The expected document is limited to 1 MiB and 32 requests. Supply
 1 to 32 regular report files of at most 16 MiB each, 64 MiB combined.
