@@ -366,9 +366,10 @@ out of cases and target output, which can appear in evidence.
 | 3 | Execution, observation, cleanup or report failure |
 
 An expected nonzero target exit can pass. A mismatch leaves subsequent
-cases eligible. A run error stops execution and takes precedence over a
-mismatch. A signal, timeout, missing result or truncated observation
-cannot satisfy an expected exit.
+cases eligible. A run error (including a cleanup failure) stops
+execution and takes precedence over a mismatch or an earlier
+configuration error. A signal, timeout, missing result or truncated
+observation cannot satisfy an expected exit.
 
 `--json` writes a single version 1 object on stdout, including on
 invocation errors. Check the process exit as well. A failed output

@@ -310,6 +310,58 @@ func TestCheckCleanupDeadline(t *testing.T) {
 	}
 }
 
+func TestCheckCleanupErrors(t *testing.T) {
+	temp := suiteTemp(t)
+	for _, key := range []string{"TMPDIR", "TEMP", "TMP"} {
+		t.Setenv(key, temp)
+	}
+	w1, err := prepareWorkspace(t.Context(), resolvedCase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2, err := prepareWorkspace(t.Context(), resolvedCase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close w1.root ahead of time so root.Close returns an error, and remove
+	// both workspace directories so w.remove fails for both workspaces.
+	root, err := os.OpenRoot(w1.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1.root = root
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(w1.base); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(w2.base); err != nil {
+		t.Fatal(err)
+	}
+	got := cleanupWorkspaces([]*workspace{w1, w2}, time.Now().Add(cleanupTimeout))
+	if got == nil {
+		t.Fatal("expected cleanup errors for both workspaces")
+	}
+	msg := got.Error()
+	for _, want := range []string{suiteName(w1.base), suiteName(w2.base), "workspace replaced"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("missing %q in cleanup error %q", want, msg)
+		}
+	}
+	// Cleanup failure takes precedence over an earlier UsageError while keeping both diagnostics.
+	argErr := errors.New("arguments exceed the native command limit")
+	cleanErr := fmt.Errorf("workspace cleanup timeout: %w", context.DeadlineExceeded)
+	if stillUsage := joinCleanupError(&UsageError{argErr}, nil); !errors.As(stillUsage, new(*UsageError)) {
+		t.Fatalf("expected UsageError without cleanup failure, got %v", stillUsage)
+	}
+	mixed := joinCleanupError(&UsageError{argErr}, cleanErr)
+	var usage *UsageError
+	if errors.As(mixed, &usage) || !errors.Is(mixed, argErr) || !errors.Is(mixed, cleanErr) {
+		t.Fatalf("expected non-usage joined error keeping both causes, got %v", mixed)
+	}
+}
+
 func TestCheckFinalFileDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), caseTimeout)
 	defer cancel()

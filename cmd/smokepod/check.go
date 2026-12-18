@@ -117,7 +117,7 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 	} else if err != nil {
 		code = exitRuntimeError
 		var usage *smokepod.UsageError
-		if errors.As(err, &usage) {
+		if errors.As(err, &usage) && (args[1] == "reports" || configurationOnly(x.report.Errors)) {
 			code = exitConfigError
 		}
 	} else if args[1] == "check" && !x.report.Passed() || args[1] == "reports" && !x.set.Passed() {

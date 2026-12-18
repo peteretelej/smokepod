@@ -55,7 +55,7 @@ func executeChecks(ctx context.Context, suite *resolvedSuite, path string) (repo
 		}
 		if cleanupErr := cleanupWorkspaces(work, cleanupBy); cleanupErr != nil {
 			report.issue("cleanup", cleanupErr, nil, nil)
-			err = errors.Join(err, cleanupErr)
+			err = joinCleanupError(err, cleanupErr)
 		}
 		if err == nil && ctx.Err() != nil {
 			err = ctx.Err()
@@ -129,6 +129,18 @@ func executeChecks(ctx context.Context, suite *resolvedSuite, path string) (repo
 		cleanupBy = time.Time{}
 	}
 	return
+}
+
+func joinCleanupError(err, cleanupErr error) error {
+	if cleanupErr == nil {
+		return err
+	}
+	// Cleanup failure is a run error (exit 3) and takes precedence over an
+	// earlier configuration error while preserving both diagnostics.
+	if usage, ok := err.(*UsageError); ok {
+		err = usage.Err
+	}
+	return errors.Join(err, cleanupErr)
 }
 
 func observeCase(ctx context.Context, w *workspace, target executable, c resolvedCase, remaining *int64) (CheckResult, capture, error) {

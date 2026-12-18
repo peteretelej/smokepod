@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -54,6 +55,12 @@ func renderReports(set smokepod.ReportSet) string {
 	return out.String()
 }
 
+func configurationOnly(issues []smokepod.ReportError) bool {
+	return len(issues) > 0 && !slices.ContainsFunc(issues, func(e smokepod.ReportError) bool {
+		return e.Stage != "configuration"
+	})
+}
+
 // The composite retains the check status and report even if presentation fails.
 func summaryCommand() *cli.Command {
 	return &cli.Command{
@@ -70,7 +77,7 @@ func summaryCommand() *cli.Command {
 			}
 			status := "0"
 			switch {
-			case len(r.Errors) > 0 && r.Errors[0].Stage == "configuration":
+			case configurationOnly(r.Errors):
 				status = "2"
 			case len(r.Errors) > 0:
 				status = "3"

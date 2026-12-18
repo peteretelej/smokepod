@@ -160,4 +160,29 @@ func TestCLI_ReportsIntegrity(t *testing.T) {
 		}
 		collect(t, stopped, 1)
 	})
+	t.Run("mixed configuration and cleanup summary status", func(t *testing.T) {
+		target := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "")
+		r := check(t, target, `{"id":"ok","args":[]}`, 0)
+		r.Results = []smokepod.CheckResult{}
+		r.Errors = []smokepod.ReportError{
+			{Stage: "configuration", Message: "arguments exceed the native command limit"},
+			{Stage: "cleanup", Message: "workspace cleanup timeout"},
+		}
+		if configurationOnly(r.Errors) {
+			t.Fatal("mixed configuration and cleanup errors classified as configuration-only")
+		}
+		if !configurationOnly(r.Errors[:1]) {
+			t.Fatal("pure configuration error not classified as configuration-only")
+		}
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, path, string(data))
+		runCheckCLI(t, exe, 3, "action-summary", path, suite, target, "2")
+		out := runCheckCLI(t, exe, 0, "action-summary", path, suite, target, "3")
+		if !strings.Contains(out, "configuration error") || !strings.Contains(out, "cleanup error") {
+			t.Fatalf("missing mixed diagnostics in summary: %s", out)
+		}
+	})
 }

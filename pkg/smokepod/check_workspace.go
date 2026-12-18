@@ -141,19 +141,19 @@ type workspace struct {
 }
 
 func cleanupWorkspaces(work []*workspace, deadline time.Time) error {
-	var first error
+	var all error
 	for _, w := range work {
 		if w.root != nil {
-			first = errors.Join(first, w.root.Close())
+			all = errors.Join(all, w.root.Close())
 		}
-		if err := w.remove(deadline); err != nil && first == nil {
-			first = fmt.Errorf("workspace cleanup incomplete at %s: %w", suiteName(w.base), err)
+		if err := w.remove(deadline); err != nil {
+			all = errors.Join(all, fmt.Errorf("workspace cleanup incomplete at %s: %w", suiteName(w.base), err))
 		}
 		if !time.Now().Before(deadline) {
-			return errors.Join(first, fmt.Errorf("workspace cleanup timeout: %w", context.DeadlineExceeded))
+			return errors.Join(all, fmt.Errorf("workspace cleanup timeout: %w", context.DeadlineExceeded))
 		}
 	}
-	return first
+	return all
 }
 
 func (w *workspace) remove(deadline time.Time) (err error) {
