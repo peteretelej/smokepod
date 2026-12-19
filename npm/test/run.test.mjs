@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile, chmod } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readFile, rm, writeFile, chmod } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -42,20 +42,19 @@ test('fails with a recovery message when the platform package is missing', async
 
 test('spawns the binary from SMOKEPOD_BINARY override', async () => {
   await withTempPackage(async ({ packageRoot }) => {
-    const fakeBinary = path.join(packageRoot, 'fake-smokepod');
-    await writeFile(
-      fakeBinary,
+    const result = runLauncher(
+      packageRoot,
       [
-        '#!/usr/bin/env node',
-        "process.stdout.write(JSON.stringify(process.argv.slice(2)));",
-        'process.exit(23);'
-      ].join('\n')
+        '-e',
+        'process.stdout.write(JSON.stringify(process.argv.slice(1))); process.exit(23);',
+        '--',
+        '--json',
+        'config.yaml'
+      ],
+      {
+        SMOKEPOD_BINARY: process.execPath
+      }
     );
-    await chmod(fakeBinary, 0o755);
-
-    const result = runLauncher(packageRoot, ['--json', 'config.yaml'], {
-      SMOKEPOD_BINARY: fakeBinary
-    });
 
     assert.equal(result.status, 23);
     assert.equal(result.stdout, '["--json","config.yaml"]');
@@ -76,17 +75,12 @@ test('spawns the binary from a platform package in node_modules', async () => {
 
     const binName = platform === 'win32' ? 'smokepod.exe' : 'smokepod';
     const binaryPath = path.join(pkgBinDir, binName);
-    await writeFile(
-      binaryPath,
-      [
-        '#!/usr/bin/env node',
-        "process.stdout.write('platform-pkg-ok');",
-        'process.exit(0);'
-      ].join('\n')
-    );
+    await copyFile(process.execPath, binaryPath);
     await chmod(binaryPath, 0o755);
 
-    const result = runLauncher(packageRoot, [], { SMOKEPOD_BINARY: '' });
+    const result = runLauncher(packageRoot, ['-e', "process.stdout.write('platform-pkg-ok');"], {
+      SMOKEPOD_BINARY: ''
+    });
 
     assert.equal(result.status, 0);
     assert.equal(result.stdout, 'platform-pkg-ok');
