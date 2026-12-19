@@ -73,7 +73,7 @@ func TestCheckUnsafeFiles(t *testing.T) {
 		}
 	}
 	if _, err := checkRun(t, t.Context(), CheckOptions{Target: sentinel, Suite: dir}); err == nil ||
-		!strings.Contains(err.Error(), "cannot execute") || !strings.Contains(err.Error(), sentinel) ||
+		!strings.Contains(err.Error(), "cannot execute") || !strings.Contains(err.Error(), suiteName(sentinel)) ||
 		!strings.Contains(err.Error(), "temporary directory") {
 		t.Fatalf("expected executability error naming path and temp-dir guidance, got %v", err)
 	}

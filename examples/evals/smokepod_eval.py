@@ -78,7 +78,7 @@ def _invoke(argv, cwd, env, deadline, cancel):
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     pass
-        elif not clean and os.name == "posix":
+        if not clean and os.name == "posix":
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
