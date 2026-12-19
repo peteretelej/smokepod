@@ -1,21 +1,30 @@
 """Shared executable boundary for the promptfoo and Inspect examples."""
 
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, Thread
 import time
 
 
-def _read(pipe, limit):
-    data = pipe.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("smokepod output limit exceeded")
-    return data
+def _read(pipe, limit, results, key):
+    try:
+        data = pipe.read(limit + 1)
+        if len(data) > limit:
+            results[key] = ValueError("smokepod output limit exceeded")
+        else:
+            results[key] = data
+    except BaseException as exc:
+        results[key] = exc
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
 
 
 def _unique(pairs):
@@ -28,31 +37,55 @@ def _unique(pairs):
 def _invoke(argv, cwd, env, deadline, cancel):
     if cancel.is_set() or time.monotonic() >= deadline:
         raise TimeoutError("smokepod timed out")
-    with ThreadPoolExecutor(max_workers=2) as pool, subprocess.Popen(
+    process = subprocess.Popen(
         argv, cwd=cwd, env=env, start_new_session=os.name == "posix",
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    ) as process:
-        try:
-            out = pool.submit(_read, process.stdout, 17 << 20)
-            err = pool.submit(_read, process.stderr, 64 << 10)
-            while process.poll() is None:
-                if cancel.wait(0.02) or time.monotonic() >= deadline:
-                    raise TimeoutError("smokepod timed out")
-                for stream in (out, err):
-                    if stream.done():
-                        stream.result()
-            err.result()
-            raw = out.result()
-        finally:
-            if process.poll() is None:
-                # SIGTERM lets the CLI stop the separate target group. On
-                # Windows the CLI owns a kill-on-close job from target creation.
-                process.terminate()
-                try:
-                    process.wait(timeout=12)
-                except subprocess.TimeoutExpired:
+    )
+    results = {}
+    out = Thread(target=_read, args=(process.stdout, 17 << 20, results, "out"), daemon=True)
+    err = Thread(target=_read, args=(process.stderr, 64 << 10, results, "err"), daemon=True)
+    out.start()
+    err.start()
+    clean = False
+    try:
+        while process.poll() is None or out.is_alive() or err.is_alive():
+            if cancel.wait(0.02) or time.monotonic() >= deadline:
+                raise TimeoutError("smokepod timed out")
+            for key in ("out", "err"):
+                if isinstance(results.get(key), BaseException):
+                    raise results[key]
+        for key in ("err", "out"):
+            if isinstance(results.get(key), BaseException):
+                raise results[key]
+        raw = results["out"]
+        clean = True
+    finally:
+        if process.poll() is None:
+            # SIGTERM lets the CLI stop the separate target group. On
+            # Windows the CLI owns a kill-on-close job from target creation.
+            process.terminate()
+            try:
+                process.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                if os.name == "posix":
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
                     process.kill()
+                try:
                     process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        elif not clean and os.name == "posix":
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if not clean:
+            out.join(0.2)
+            err.join(0.2)
     try:
         report = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
     except (ValueError, RecursionError) as exc:

@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -269,3 +270,31 @@ class Adapters(unittest.TestCase):
 
         asyncio.run(cancel())
         self.assert_stopped(marker)
+
+    def test_inherited_pipe_holder_respects_timeout(self):
+        marker = self.directory / "holder.pid"
+        self.addCleanup(marker.unlink, missing_ok=True)
+        child_code = (
+            "import pathlib, subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], close_fds=False); "
+            "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='utf-8')"
+        )
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            smokepod_eval._invoke(
+                [sys.executable, "-c", child_code, str(marker)],
+                self.directory, dict(os.environ), started + 1.0, Event(),
+            )
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 6.0)
+        holder_pid = int(marker.read_text(encoding="utf-8").strip())
+        if os.name == "posix":
+            end = time.monotonic() + 2
+            while running(holder_pid) and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertFalse(running(holder_pid), holder_pid)
+        elif running(holder_pid):
+            try:
+                os.kill(holder_pid, signal.SIGTERM)
+            except OSError:
+                pass
