@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"path"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -157,6 +158,50 @@ func ReadCheckReport(path string, opts CheckOptions) (Report, error) {
 		return r, fmt.Errorf("target identity mismatch")
 	}
 	return r, r.validate(suite)
+}
+
+// CaseSource locates a selected case's id key and preserves literal CLI arguments.
+type CaseSource struct {
+	Path string
+	Line int
+	Args []string
+}
+
+// CaseSources returns display details for a validated report only while the
+// original suite bytes are available. Lines are one-based.
+func (r Report) CaseSources(suite string) map[string]CaseSource {
+	if len(r.Errors) != 0 || len(r.Cases) == 0 || r.SuiteDigest == "" {
+		return nil
+	}
+	root, name, err := openLocalPath(suite)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = root.Close() }()
+	if name == "" {
+		name = "suite.json"
+		suite = filepath.Join(suite, name)
+	}
+	data, err := readSuiteFile(root, name, maxSuiteBytes)
+	if err != nil || digest(data) != r.SuiteDigest {
+		return nil
+	}
+	doc, err := decodeSuite(data)
+	if err != nil || len(doc.idLines) != len(doc.Cases) {
+		return nil
+	}
+	sources := make(map[string]CaseSource, len(r.Cases))
+	selected := r.Cases
+	for i, c := range doc.Cases {
+		if len(selected) != 0 && c.ID == selected[0].ID {
+			sources[c.ID] = CaseSource{Path: suite, Line: doc.idLines[i], Args: c.Args}
+			selected = selected[1:]
+		}
+	}
+	if len(sources) != len(r.Cases) {
+		return nil
+	}
+	return sources
 }
 
 type limitedBuffer struct {

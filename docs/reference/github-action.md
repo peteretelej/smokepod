@@ -12,6 +12,8 @@ Build your target first. With `mode: check` the Action runs
 | `cli-version` | Required. Exact release version with optional prerelease, without the tag's leading `v`. |
 | `cli-sha256` | Required. All 64 lowercase hex digits for this platform's CLI, pinned by the caller. |
 | `cli-path` | Optional. Copy this local file instead of downloading the release asset. The same pins apply. |
+| `log-previews` | Optional. Set to `'true'` to show bounded, escaped command arguments and expected and observed values in the step log. Defaults to `'false'`. |
+| `rerun-command` | Optional. Display a project command in the summary. Supply one printable line of up to 1,024 bytes. Smokepod never executes it. |
 
 Use ordinary local paths without links or control characters. Include
 `.exe` for the Windows target. Use native Windows or relative paths with
@@ -84,10 +86,42 @@ available through `report-path`, including on mismatch. Treat all its
 contents as untrusted, including control characters in previews. Keep
 fixtures free of secrets and restrict artifact access.
 
+### Read a failed check
+
+With the matching CLI, the failed step shows up to five distinct
+differences in suite order, subject to a size limit. For example, the
+broken importer exits 1 as expected but empties an input file.
+
+```text
+fail import.missing · examples/check/suite.json:5
+  command: broken
+  files/report (preserve input): expected file (6 bytes), observed file (0 bytes)
+```
+
+The summary includes escaped previews, a focused rerun of the first
+failing case and the full suite command. For an MCP checkpoint it names
+the tool, step number and number of unrun steps. Repeated differences
+share one comparison when their fields and full evidence match. Each
+case keeps its own result in JSON. A source line identifies the case ID
+in the original suite, when its bytes can be verified.
+
+Reruns assume the same checkout, executable and fixture setup. For a
+project that requires an extra setup step, supply a trusted command
+such as `rerun-command: ./scripts/check-importer`. Never derive it from
+target output. The command is displayed separately from the focused
+rerun. Older CLI pins may only produce the original job summary.
+
+By default, the step log includes case names, locations, fields,
+exit codes and byte counts. Enable `log-previews` only when arguments
+and output can be public. Escaping prevents formatting problems but
+cannot hide secrets. This setting leaves the job summary and JSON
+unchanged. For incomplete runs, the log reports the error stage and
+points to the summary. A run error takes priority over any mismatches.
+
 The step fails on a mismatch, invalid configuration, execution failure,
 invalid report or local delivery error. `check-status` contains the
-[exit code](check.md#results) only after validation and a successful local
-summary write. Check step and job outcomes too. The Action escapes and
+[exit code](check.md#results) only after validation and successful local
+summary and log delivery. Check step and job outcomes too. The Action escapes and
 bounds its summary below 1 MiB. The adjacent `summary.md` retains the
 same bytes. GitHub assigns each step its own summary file. An upload
 failure at GitHub can lose a summary without failing that step.

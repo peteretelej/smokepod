@@ -97,6 +97,12 @@ func main() {
 		must(os.Link(args[1], "report"))
 	case "marker":
 		must(os.WriteFile(args[1], nil, 0600))
+	case "count":
+		f, err := os.OpenFile(args[1], os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		must(err)
+		_, err = f.WriteString("run\n")
+		must(err)
+		must(f.Close())
 	case "ready":
 		must(os.WriteFile(args[1], []byte(fmt.Sprint(os.Getpid())), 0600))
 		time.Sleep(25 * time.Second)

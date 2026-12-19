@@ -52,6 +52,7 @@ type FileRequirement struct {
 type suiteDocument struct {
 	Version int         `json:"version"`
 	Cases   []suiteCase `json:"cases"`
+	idLines []int
 }
 
 type suiteCase struct {
@@ -238,6 +239,7 @@ func loadSuite(path, platform, caseID string) (*resolvedSuite, error) {
 
 func decodeSuite(data []byte) (suiteDocument, error) {
 	var doc suiteDocument
+	line, offset := 1, int64(0)
 	// JSON null otherwise silently resets Go fields. Bound expansion before
 	// allocating typed slices and maps, including for malformed documents.
 	dec := jsontext.NewDecoder(bytes.NewReader(data))
@@ -261,6 +263,13 @@ func decodeSuite(data []byte) (suiteDocument, error) {
 		if dec.StackDepth() >= 2 {
 			if k, size := dec.StackIndex(2); k == jsontext.KindBeginArray && size > maxSuiteCases {
 				return doc, fmt.Errorf("cases exceeds %d entries", maxSuiteCases)
+			}
+		}
+		if dec.StackDepth() == 3 {
+			if k, size := dec.StackIndex(3); k == jsontext.KindBeginObject && size%2 == 1 && t.String() == "id" {
+				line += bytes.Count(data[offset:dec.InputOffset()], []byte{'\n'})
+				offset = dec.InputOffset()
+				doc.idLines = append(doc.idLines, line)
 			}
 		}
 	}

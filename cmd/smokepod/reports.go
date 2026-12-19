@@ -3,12 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
-	"html"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/peteretelej/smokepod/pkg/smokepod"
 	"github.com/urfave/cli/v3"
@@ -23,6 +20,7 @@ func (x *exactRun) reportsCommand() *cli.Command {
 			&cli.StringFlag{Name: "expected", Usage: "Expected runs JSON file", OnlyOnce: true},
 			&cli.StringSliceFlag{Name: "report", Usage: "Check report path (repeatable)"},
 			&cli.BoolFlag{Name: "json", Usage: "Print the reports and collection errors as JSON", OnlyOnce: true},
+			summaryFlag(),
 		},
 		OnUsageError: func(_ context.Context, _ *cli.Command, err error, _ bool) error { return err },
 		Action: func(_ context.Context, cmd *cli.Command) error {
@@ -30,9 +28,13 @@ func (x *exactRun) reportsCommand() *cli.Command {
 				return fmt.Errorf("use smokepod reports --suite DIR --expected FILE --report FILE")
 			}
 			x.machine = cmd.Bool("json")
+			if cmd.Bool("summary") && !x.machine {
+				return fmt.Errorf("--summary requires --json")
+			}
+			x.opts.Suite = cmd.String("suite")
 			var err error
 			x.set, err = smokepod.ValidateReports(smokepod.ReportOptions{
-				Suite: cmd.String("suite"), Expected: cmd.String("expected"), Reports: cmd.StringSlice("report"),
+				Suite: x.opts.Suite, Expected: cmd.String("expected"), Reports: cmd.StringSlice("report"),
 			})
 			return err
 		},
@@ -87,69 +89,16 @@ func summaryCommand() *cli.Command {
 			if status != args[3] {
 				return cli.Exit("check status and report disagree", exitRuntimeError)
 			}
-			_, err = fmt.Fprint(os.Stdout, actionSummary(r, opts))
+			view := newCheckView(r, opts)
+			_, err = fmt.Fprint(os.Stdout, view.markdown(os.Getenv("SMOKEPOD_RERUN_COMMAND")))
 			if err != nil || os.Stdout.Close() != nil {
 				return cli.Exit("cannot write job summary", exitRuntimeError)
+			}
+			log := summaryLog([]checkView{view}, os.Getenv("SMOKEPOD_LOG_PREVIEWS") == "true", "job summary")
+			if _, err := os.Stderr.WriteString(log); err != nil {
+				return cli.Exit("cannot write check log", exitRuntimeError)
 			}
 			return nil
 		},
 	}
-}
-
-func actionSummary(r smokepod.Report, opts smokepod.CheckOptions) string {
-	var out strings.Builder
-	out.WriteString("## Smokepod check\n\n<pre>\n")
-	add := func(format string, args ...any) {
-		line := fmt.Sprintf(format, args...)
-		var escaped strings.Builder
-		for _, ch := range line {
-			switch {
-			case ch == ':' || ch == '`' || ch == '@':
-				fmt.Fprintf(&escaped, "&#%d;", ch)
-			case !unicode.IsPrint(ch):
-				quoted := strconv.QuoteRuneToASCII(ch)
-				escaped.WriteString(quoted[1 : len(quoted)-1])
-			default:
-				escaped.WriteString(html.EscapeString(string(ch)))
-			}
-			if escaped.Len() > 4096 {
-				escaped.WriteString("...")
-				break
-			}
-		}
-		out.WriteString(escaped.String())
-		out.WriteByte('\n')
-	}
-	add("%s/%s  %d completed", r.OS, r.Arch, len(r.Results))
-	add("Target SHA-256 %s", r.Target.SHA256)
-	add("Suite %s  Plan %s", r.SuiteDigest, r.PlanDigest)
-	add("Rerun locally with smokepod check --suite %s --target %s", localQuote(opts.Suite), localQuote(opts.Target))
-	for _, issue := range r.Errors {
-		id := ""
-		if issue.Case != nil {
-			id = issue.Case.ID
-		}
-		add("%s %s error %s", id, issue.Stage, issue.Message)
-		if out.Len() >= 32768 {
-			break
-		}
-	}
-	if r.Passed() {
-		add("All selected cases passed")
-	}
-	for _, result := range r.Results {
-		if result.Status != "fail" {
-			continue
-		}
-		add("fail %s %s", result.ID, result.Variant)
-		for _, d := range result.Differences {
-			add("%s expected %s, observed %s", d.Field, describe(d.Expected), describe(d.Actual))
-			if out.Len() >= 65536 {
-				out.WriteString("See the full report for remaining details.\n</pre>\n")
-				return out.String()
-			}
-		}
-	}
-	out.WriteString("</pre>\n")
-	return out.String()
 }

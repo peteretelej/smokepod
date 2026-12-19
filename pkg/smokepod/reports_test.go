@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -17,6 +18,53 @@ func reportJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+func TestReportsCaseSources(t *testing.T) {
+	dir := suiteTemp(t)
+	data := strings.ReplaceAll(`{"version":1,"cases":[
+		{"id":"off","disabled":true,"args":[]},
+		{"id":"win","platforms":["windows"],"args":[]},
+		{"args":["two words","[]|]*|*.rs","\n"],
+		 "i\u0064":
+		    "a\u002eb"},
+		{"steps":[{"call":"echo","arguments":{"id":"nested"},"expect":{}}],
+		 "id":"id"}
+	]}`, "\n", "\r\n")
+	path := suiteWrite(t, dir, "suite.json", data)
+	custom := suiteWrite(t, dir, "custom.json", data)
+	inv, err := ResolveSuite(dir, "linux", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Report{Version: 1, OS: "linux", Inventory: inv}
+	for suite, want := range map[string]string{dir: path, path: path, custom: custom} {
+		got := r.CaseSources(suite)
+		cli, mcp := got["a.b"], got["id"]
+		if len(got) != 2 || cli.Path != want || cli.Line != 5 || !slices.Equal(cli.Args, []string{"two words", "[]|]*|*.rs", "\n"}) ||
+			mcp.Path != want || mcp.Line != 8 || mcp.Args != nil {
+			t.Fatalf("sources for %s: %#v", suite, got)
+		}
+	}
+	r.Inventory, err = ResolveSuite(dir, "linux", "id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.CaseSources(dir); len(got) != 1 || got["id"].Line != 8 {
+		t.Fatalf("filtered sources: %#v", got)
+	}
+	r.Errors = []ReportError{{Stage: "run"}}
+	if got := r.CaseSources(dir); got != nil {
+		t.Fatalf("sources for error report: %#v", got)
+	}
+	r.Errors = nil
+	suiteWrite(t, dir, "suite.json", "\n"+data)
+	if got := r.CaseSources(dir); got != nil {
+		t.Fatalf("sources for changed suite: %#v", got)
+	}
+	if got := r.CaseSources(filepath.Join(dir, "missing")); got != nil {
+		t.Fatalf("sources for missing suite: %#v", got)
+	}
 }
 
 func TestReports(t *testing.T) {
