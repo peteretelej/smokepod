@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/peteretelej/smokepod/pkg/smokepod"
 	"github.com/urfave/cli/v3"
@@ -207,6 +209,18 @@ func localQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", escape) + "'"
 }
 
+func printableHint(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func describe(e smokepod.Evidence) string {
 	if e.Kind == "exit" {
 		return e.Preview
@@ -247,7 +261,8 @@ func (x *exactRun) render(command string) string {
 		}
 		fmt.Fprintf(&out, "%s error %q\n", problem.Stage, problem.Message)
 	}
-	if command == "check" && !x.report.Passed() && x.opts.Suite != "" && x.opts.Target != "" {
+	if command == "check" && !x.report.Passed() && x.opts.Suite != "" && x.opts.Target != "" &&
+		printableHint(x.opts.Suite) && printableHint(x.opts.Target) && printableHint(x.opts.Case) {
 		fmt.Fprintf(&out, "rerun: smokepod check --suite %s --target %s", localQuote(x.opts.Suite), localQuote(x.opts.Target))
 		if x.opts.Case != "" {
 			fmt.Fprintf(&out, " --case %s", localQuote(x.opts.Case))

@@ -88,6 +88,15 @@ func TestCLI_Check(t *testing.T) {
 	if out := runCheckCLI(t, cli, 2, append(base, "--case=")...); !strings.Contains(out, "--case must not be empty") || strings.Contains(out, "rerun:") {
 		t.Errorf("rejected selector: %s", out)
 	}
+	for _, args := range [][]string{
+		{"check", "--suite", suite, "--target", good, "--case", "bad\x1b[31m"},
+		{"check", "--suite", suite + "\x1b[31m", "--target", good},
+		{"check", "--suite", suite, "--target", good + "\x1b[31m"},
+	} {
+		if out := runCheckCLI(t, cli, 2, args...); strings.Contains(out, "rerun:") || strings.Contains(out, "\x1b") {
+			t.Errorf("control-character rerun hint leaked for %q: %q", args, out)
+		}
+	}
 	bad := []string{"check", "--suite", suite, "--target", broken, "--case", "import.missing"}
 	out := runCheckCLI(t, cli, 1, bad...)
 	for _, word := range []string{"fail import.missing", "files/report", "expected", `"saved\n"`, "observed", `""`, fmt.Sprintf("rerun: smokepod check --suite '%s' --target '%s' --case 'import.missing'", suite, broken)} {
