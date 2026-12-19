@@ -89,8 +89,11 @@ func openExecutable(path string, copyTo *os.File) (executable, error) {
 	if err != nil {
 		return exe, err
 	}
-	if !before.Mode().IsRegular() || suiteLink(before) || before.Size() == 0 || before.Size() > maxExecutableBytes || !canExecute(path) {
-		return exe, fmt.Errorf("expected an executable regular file (1 to %d bytes)", maxExecutableBytes)
+	if !before.Mode().IsRegular() || suiteLink(before) || before.Size() == 0 || before.Size() > maxExecutableBytes {
+		return exe, fmt.Errorf("expected a regular file (1 to %d bytes)", maxExecutableBytes)
+	}
+	if !canExecute(path) {
+		return exe, fmt.Errorf("cannot execute %s (check file permissions and whether the directory or temporary directory disallows execution)", suiteName(path))
 	}
 	file, err := root.OpenFile(name, suiteReadFlags, 0)
 	if err != nil {
