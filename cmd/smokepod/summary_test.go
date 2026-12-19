@@ -49,6 +49,31 @@ func TestCLI_CheckSummaryGroups(t *testing.T) {
 	}
 }
 
+func TestCLI_CheckSummaryMatchingPreviews(t *testing.T) {
+	var r smokepod.Report
+	r.Cases = []smokepod.SelectedCase{{ID: "long"}}
+	want := smokepod.Evidence{Kind: "bytes", Bytes: 156, Preview: `"same prefix"...`, SHA256: strings.Repeat("a", 64)}
+	got := want
+	got.SHA256 = strings.Repeat("b", 64)
+	r.Results = []smokepod.CheckResult{{
+		CaseKey: smokepod.CaseKey{ID: "long"}, Status: "fail",
+		Differences: []smokepod.Difference{{Field: "stdout", Expected: want, Actual: got}},
+	}}
+	v := newCheckView(r, smokepod.CheckOptions{})
+	if body := html.UnescapeString(v.markdown("")); !strings.Contains(body, "expected aaaaaaaaaaaa, observed bbbbbbbbbbbb") {
+		t.Fatal(body)
+	}
+	if log := summaryLog([]checkView{v}, false, "job summary"); strings.Contains(log, "aaaaaaaaaaaa") || strings.Contains(log, "bbbbbbbbbbbb") || !strings.Contains(log, "Previews match") {
+		t.Fatal(log)
+	}
+	got.SHA256 = want.SHA256[:63] + "b"
+	r.Results[0].Differences[0].Actual = got
+	v = newCheckView(r, smokepod.CheckOptions{})
+	if body := v.markdown(""); !strings.Contains(body, want.SHA256) || !strings.Contains(body, got.SHA256) {
+		t.Fatal(body)
+	}
+}
+
 func TestCLI_CheckSummaryBounds(t *testing.T) {
 	r := smokepod.Report{Inventory: smokepod.Inventory{Cases: []smokepod.SelectedCase{{ID: "--json"}}}}
 	result := smokepod.CheckResult{CaseKey: smokepod.CaseKey{ID: "--json"}, Status: "fail"}

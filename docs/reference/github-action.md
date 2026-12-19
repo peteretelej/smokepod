@@ -100,10 +100,12 @@ fail import.missing · examples/check/suite.json:5
 
 The summary includes escaped previews, a focused rerun of the first
 failing case and the full suite command. For an MCP checkpoint it names
-the tool, step number and number of unrun steps. Repeated differences
-share one comparison when their fields and full evidence match. Each
-case keeps its own result in JSON. A source line identifies the case ID
-in the original suite, when its bytes can be verified.
+the tool, step number and number of unrun steps. When the previews and
+byte counts match but the contents differ, the summary shows enough of
+each SHA-256 digest to distinguish them. Repeated differences share one
+comparison when their fields and full evidence match. Each case keeps
+its own result in JSON. A source line identifies the case ID in the
+original suite, when its bytes can be verified.
 
 Reruns assume the same checkout, executable and fixture setup. For a
 project that requires an extra setup step, supply a trusted command
@@ -111,12 +113,17 @@ such as `rerun-command: ./scripts/check-importer`. Never derive it from
 target output. The command is displayed separately from the focused
 rerun. Older CLI pins may only produce the original job summary.
 
+`log-previews` controls only the step log. Even when it is off, the
+job summary shows expected and observed value previews and can show
+literal CLI arguments from the verified suite for failed cases. Keep
+secrets out of arguments, fixtures and output. Escaping does not hide
+them.
+
 By default, the step log includes case names, locations, fields,
 exit codes and byte counts. Enable `log-previews` only when arguments
-and output can be public. Escaping prevents formatting problems but
-cannot hide secrets. This setting leaves the job summary and JSON
-unchanged. For incomplete runs, the log reports the error stage and
-points to the summary. A run error takes priority over any mismatches.
+and output can be public. The JSON report is unchanged. For incomplete
+runs, the log reports the error stage and points to the summary. A run
+error takes priority over any mismatches.
 
 The step fails on a mismatch, invalid configuration, execution failure,
 invalid report or local delivery error. `check-status` contains the

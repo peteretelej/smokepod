@@ -83,7 +83,9 @@ func (v checkView) caseLabel(i int) string {
 	if r.Variant != "" {
 		label += " (" + r.Variant + ")"
 	}
-	if m := r.MCP; m != nil && len(m.Steps) > 0 && strings.HasPrefix(r.Differences[0].Field, "steps/") {
+	if m := r.MCP; m != nil && len(m.Steps) > 0 && slices.ContainsFunc(r.Differences, func(d smokepod.Difference) bool {
+		return strings.HasPrefix(d.Field, "steps/")
+	}) {
 		last := m.Steps[len(m.Steps)-1]
 		label += fmt.Sprintf(" · step %d of %d · %s · %d unrun", last.Index, len(m.Steps)+m.Unrun, last.Name, m.Unrun)
 	}
@@ -193,6 +195,13 @@ func (s *summaryText) differences(v checkView) {
 		line := s.encode(fmt.Sprintf("  %s: expected %s, observed %s\n", field, comparisonValue(d.Expected, s.previews), comparisonValue(d.Actual, s.previews)))
 		if d.Expected.SHA256 != "" && d.Expected.SHA256 != d.Actual.SHA256 && d.Expected.Preview == d.Actual.Preview {
 			line += "  Previews match, but the full contents differ.\n"
+			if !s.log && d.Expected.Bytes == d.Actual.Bytes {
+				want, got := d.Expected.SHA256, d.Actual.SHA256
+				if len(want) > 12 && len(got) > 12 && want[:12] != got[:12] {
+					want, got = want[:12], got[:12]
+				}
+				line += fmt.Sprintf("  SHA-256: expected %s, observed %s\n", want, got)
+			}
 		}
 		if !slices.Equal(previous, g.cases) {
 			for j, i := range g.cases {
