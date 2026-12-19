@@ -75,11 +75,17 @@ func launchOwned(path string, args []string, attr *os.ProcAttr) (*ownedProcess, 
 
 func (p *ownedProcess) exited() (bool, error) { return leaderExited(p.pid) }
 
+// On Darwin, XNU killpg1 returns EPERM instead of ESRCH when every member of
+// the process group is already exiting or a zombie awaiting reaping.
+func isDarwinZombieGroup(goos string, err error) bool {
+	return goos == "darwin" && errors.Is(err, unix.EPERM)
+}
+
 // Keep the leader unreaped until after signaling. Its PID cannot be reused
 // for an unrelated group in the gap between observation and cleanup.
 func (p *ownedProcess) finish(deadline time.Time) (exit *int, signal string, err error) {
 	err = unix.Kill(-p.pid, unix.SIGKILL)
-	if errors.Is(err, unix.ESRCH) {
+	if errors.Is(err, unix.ESRCH) || isDarwinZombieGroup(runtime.GOOS, err) {
 		err = nil
 	}
 	for {
@@ -108,7 +114,7 @@ func (p *ownedProcess) finish(deadline time.Time) (exit *int, signal string, err
 		if errors.Is(probeErr, unix.ESRCH) {
 			return exit, signal, err
 		}
-		if probeErr != nil || time.Now().After(deadline) {
+		if (probeErr != nil && !isDarwinZombieGroup(runtime.GOOS, probeErr)) || time.Now().After(deadline) {
 			return exit, signal, errors.Join(err, probeErr, fmt.Errorf("process group still present"))
 		}
 		time.Sleep(5 * time.Millisecond)

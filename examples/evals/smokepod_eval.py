@@ -34,6 +34,18 @@ def _unique(pairs):
     return obj
 
 
+def _kill_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # On Darwin, XNU killpg1 raises EPERM when every remaining member of
+        # the process group is already a zombie or exiting.
+        if sys.platform != "darwin":
+            raise
+
+
 def _invoke(argv, cwd, env, deadline, cancel):
     if cancel.is_set() or time.monotonic() >= deadline:
         raise TimeoutError("smokepod timed out")
@@ -68,10 +80,7 @@ def _invoke(argv, cwd, env, deadline, cancel):
                 process.wait(timeout=12)
             except subprocess.TimeoutExpired:
                 if os.name == "posix":
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    _kill_group(process.pid)
                 else:
                     process.kill()
                 try:
@@ -79,10 +88,7 @@ def _invoke(argv, cwd, env, deadline, cancel):
                 except subprocess.TimeoutExpired:
                     pass
         if not clean and os.name == "posix":
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            _kill_group(process.pid)
         if not clean:
             out.join(0.2)
             err.join(0.2)

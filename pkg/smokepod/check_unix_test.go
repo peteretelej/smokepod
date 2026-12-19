@@ -106,3 +106,15 @@ func TestCheckMarksInheritedDescriptorsCloseOnExec(t *testing.T) {
 		t.Fatalf("expected FD_CLOEXEC to be set on descriptor %d, flags=%#x err=%v", r.Fd(), after, err)
 	}
 }
+
+func TestDarwinZombieGroupError(t *testing.T) {
+	if !isDarwinZombieGroup("darwin", unix.EPERM) {
+		t.Fatal("expected darwin EPERM to be recognized as zombie-only process group")
+	}
+	if isDarwinZombieGroup("darwin", unix.ESRCH) || isDarwinZombieGroup("darwin", unix.EINVAL) {
+		t.Fatal("unexpected non-EPERM error accepted on darwin")
+	}
+	if isDarwinZombieGroup("linux", unix.EPERM) {
+		t.Fatal("linux must not ignore EPERM on process group signals")
+	}
+}
