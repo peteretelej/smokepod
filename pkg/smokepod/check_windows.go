@@ -21,6 +21,10 @@ type ownedProcess struct {
 
 func canExecute(path string) bool { return strings.EqualFold(filepath.Ext(path), ".exe") }
 
+func isClosedPipe(err error) bool {
+	return errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_NO_DATA)
+}
+
 // A process can exit before Windows releases its executable for deletion.
 func removeWorkspaceEntry(root *os.Root, name string, deadline time.Time) error {
 	err := root.Remove(name)

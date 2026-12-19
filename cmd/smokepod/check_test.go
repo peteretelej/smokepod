@@ -134,6 +134,20 @@ func TestCLI_Check(t *testing.T) {
 			t.Fatal(r)
 		}
 	}
+	// Early stdin closure with a large stdin fixture must not cancel the CLI run via SIGPIPE.
+	earlyDir := filepath.Join(filepath.Dir(cli), "early-stdin")
+	if err := os.Mkdir(earlyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(earlyDir, "huge.bin"), bytes.Repeat([]byte("x"), 1<<20), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(earlyDir, "suite.json"), []byte(`{"version":1,"cases":[{"id":"early","args":["--fromfile","missing","-o","report"],"stdin":{"file":"huge.bin"},"input":{"report":"saved\n"},"expect":{"exit":1,"stderr":"missing input\n"}},{"id":"after","args":[]}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := machineCheck(t, cli, 0, "check", "--suite", earlyDir, "--target", good, "--json"); !r.Passed() || len(r.Results) != 2 {
+		t.Fatalf("early stdin close failed CLI check: %+v", r)
+	}
 }
 
 func TestCLI_CheckEarlyJSON(t *testing.T) {

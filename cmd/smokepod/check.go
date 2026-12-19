@@ -77,7 +77,13 @@ func (x *exactRun) action(ctx context.Context, cmd *cli.Command) error {
 // before Action. Keep literal draft arguments out of flag parsing entirely.
 func (x *exactRun) run(root *cli.Command, args []string) int {
 	x.active = true
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE)
+	// Divert SIGPIPE separately so an early-closing target stdin never cancels
+	// the run, while a broken report stdout still returns EPIPE (exit 3) without
+	// leaking SIG_IGN to target executables.
+	sigpipe := make(chan os.Signal, 1)
+	signal.Notify(sigpipe, syscall.SIGPIPE)
+	defer signal.Stop(sigpipe)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if args[1] == "draft" {
 		if i := draftSeparator(root.Command("draft"), args[2:]); i >= 0 {

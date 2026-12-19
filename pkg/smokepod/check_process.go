@@ -103,6 +103,9 @@ func (w *workspace) run(ctx context.Context, target executable, c resolvedCase, 
 		var err error
 		if len(c.Stdin) != 0 {
 			_, err = f.Write(c.Stdin)
+			if isClosedPipe(err) {
+				err = nil
+			}
 		}
 		if err = errors.Join(err, f.Close()); err != nil {
 			err = fmt.Errorf("stdin: %w", err)

@@ -21,6 +21,8 @@ type ownedProcess struct {
 
 func canExecute(path string) bool { return unix.Access(path, unix.X_OK) == nil }
 
+func isClosedPipe(err error) bool { return errors.Is(err, syscall.EPIPE) }
+
 func removeWorkspaceEntry(root *os.Root, name string, _ time.Time) error {
 	return root.Remove(name)
 }

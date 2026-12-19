@@ -247,6 +247,15 @@ func TestCheckLifecycle(t *testing.T) {
 	if r, err := checkRun(t, ctx, CheckOptions{Suite: checkSuite(t, `{"id":"off","args":[]}`), Target: target}); !errors.Is(err, context.Canceled) || len(r.Results) > 0 {
 		t.Fatal(err)
 	}
+	// A target that exits before consuming large stdin grades normally instead of failing the run.
+	earlyDir := checkSuite(t, `
+		{"id":"early","args":["--fromfile","missing","-o","report"],"stdin":{"file":"huge.bin"},"input":{"report":"saved\n"},"expect":{"exit":1,"stderr":"missing input\n"}},
+		{"id":"after","args":[]}`)
+	suiteWrite(t, earlyDir, "huge.bin", strings.Repeat("x", 1<<20))
+	earlyReport := checked(t, target, earlyDir)
+	if !earlyReport.Passed() || len(earlyReport.Results) != 2 {
+		t.Fatalf("early stdin close failed run: %+v", earlyReport)
+	}
 }
 
 func childPID(t *testing.T, stdout *Evidence) int {
