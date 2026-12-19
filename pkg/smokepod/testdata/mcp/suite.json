@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "session.echo",
+      "input": {
+        "report": "saved\n"
+      },
+      "steps": [
+        {
+          "call": "echo",
+          "arguments": {
+            "item": "first",
+            "path": {
+              "path": "report"
+            }
+          },
+          "expect": {
+            "values": {
+              "/restarted": false,
+              "/structuredContent/item": "first"
+            }
+          },
+          "capture": {
+            "id": {
+              "from": "/content/0/text",
+              "match": "^id=([a-z]+)",
+              "group": 1
+            }
+          }
+        },
+        {
+          "restart": true
+        },
+        {
+          "call": "echo",
+          "arguments": {
+            "captured": {
+              "ref": "id"
+            }
+          },
+          "expect": {
+            "values": {
+              "/restarted": true,
+              "/structuredContent/captured": "abc"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

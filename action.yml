@@ -1,13 +1,21 @@
 name: 'Smokepod'
-description: 'Run smoke tests with smokepod - record, verify, or run CLI tests'
+description: 'Check a native executable or run existing Smokepod tests'
 branding:
   icon: 'check-circle'
   color: 'green'
 
 inputs:
   mode:
-    description: 'record, verify, or run'
+    description: 'check, record, verify, or run'
     required: true
+  suite:
+    description: 'Suite directory or JSON file for check'
+  cli-version:
+    description: 'Exact CLI release version without v for check'
+  cli-sha256:
+    description: 'Independently pinned CLI SHA-256 for this platform'
+  cli-path:
+    description: 'Use a local pinned CLI instead of downloading the exact release'
   target:
     description: 'Path to the target executable (e.g. /bin/sh, cmd.exe, ./my-tool)'
     required: false
@@ -46,11 +54,130 @@ inputs:
     description: 'Smokepod version to install'
     default: 'latest'
 
+outputs:
+  check-status:
+    description: 'Exit code of check after validation and local summary delivery'
+    value: ${{ steps.check.outputs.check-status }}
+  report-path:
+    description: 'Private JSON report file from check, including on failure'
+    value: ${{ steps.check.outputs.report-path }}
+
 runs:
   using: 'composite'
   steps:
+    - name: Check executable
+      id: check
+      if: ${{ inputs.mode == 'check' }}
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        SUITE: ${{ inputs.suite }}
+        TARGET: ${{ inputs.target }}
+        CLI_PATH: ${{ inputs.cli-path }}
+        CLI_VERSION: ${{ inputs.cli-version }}
+        CLI_SHA256: ${{ inputs.cli-sha256 }}
+        LEGACY_PATHS: ${{ inputs.target-args }}${{ inputs.tests }}${{ inputs.fixtures }}${{ inputs.config }}${{ inputs.timeout }}${{ inputs.run }}
+        TARGET_MODE: ${{ inputs.target-mode }}
+        INSTALL: ${{ inputs.install }}
+        VERSION: ${{ inputs.version }}
+        FAIL_FAST: ${{ inputs.fail-fast }}
+        JSON: ${{ inputs.json }}
+      run: |
+        set -euo pipefail
+        export LC_ALL=C
+        unset CDPATH
+        umask 077
+        fail() { printf '%s\n' "$1" >&2; exit 3; }
+        [[ "$MODE" == check && -n "$SUITE" && -n "$TARGET" ]] || fail 'Provide mode check, suite and target'
+        [[ -z "$LEGACY_PATHS" && "$TARGET_MODE" == shell && "$INSTALL" == true &&
+           "$VERSION" == latest && "$FAIL_FAST" == false && "$JSON" == false ]] ||
+          fail 'Omit legacy inputs in check mode'
+        number='(0|[1-9][0-9]*)'
+        part="($number|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+        pin="^$number\\.$number\\.$number(-$part(\\.$part)*)?$"
+        [[ "$CLI_VERSION" =~ $pin && "$CLI_SHA256" =~ ^[0-9a-f]{64}$ ]] ||
+          fail 'Pin cli-version without v and cli-sha256 as 64 lowercase hex digits'
+        for value in "$SUITE" "$TARGET" "$CLI_PATH" "$RUNNER_TEMP"; do
+          [[ ! "$value" =~ [[:cntrl:]] && "$value" != -* ]] || fail 'Invalid check path'
+        done
+        ext=''
+        case "$RUNNER_OS" in
+          Linux) os=linux ;;
+          macOS) os=darwin ;;
+          Windows) os=windows; ext=.exe ;;
+          *) fail 'Unsupported runner OS' ;;
+        esac
+        case "$RUNNER_ARCH" in
+          X64) arch=amd64 ;;
+          ARM64) arch=arm64 ;;
+          *) fail 'Unsupported runner architecture' ;;
+        esac
+        [[ -n "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" && -f "$TARGET" && ! -L "$TARGET" &&
+           ! -L "$SUITE" && ( -d "$SUITE" || -f "$SUITE" ) ]] || fail 'Invalid runner temp, suite or target'
+        temp=$(cd -P -- "$RUNNER_TEMP" && pwd -P)
+        for checkout in "$GITHUB_WORKSPACE" "$GITHUB_ACTION_PATH"; do
+          root=$(cd -P -- "$checkout" && pwd -P)
+          [[ "$temp/" != "$root/"* ]] || fail 'Runner temp must be outside the checkouts'
+        done
+        dir=$(mktemp -d "$temp/smokepod-check.XXXXXXXX")
+        cli="$dir/smokepod$ext"
+        if [[ -n "$CLI_PATH" ]]; then
+          source_path=$CLI_PATH
+          if [[ "$os" == windows ]]; then
+            source_path=${CLI_PATH//\\//}
+          fi
+          [[ -f "$source_path" && "/$source_path/" != */../* ]] || fail 'Invalid cli-path'
+          component=$source_path
+          while [[ -n "$component" ]]; do
+            [[ ! -L "$component" ]] || fail 'Links are not allowed in cli-path'
+            [[ "$component" == */* ]] || break
+            component=${component%/*}
+          done
+          head -c 268435457 < "$source_path" > "$cli" || fail 'Cannot copy CLI'
+        else
+          asset="smokepod_${os}_${arch}$ext"
+          curl -q --silent --fail --location --max-redirs 5 --proto '=https' --proto-redir '=https' \
+            --connect-timeout 10 --max-time 120 --max-filesize 268435456 --output "$cli" \
+            "https://github.com/peteretelej/smokepod/releases/download/v$CLI_VERSION/$asset" ||
+            fail 'Cannot download pinned release'
+        fi
+        [[ -f "$cli" && ! -L "$cli" && -s "$cli" ]] || fail 'Missing CLI'
+        size=$(wc -c < "$cli")
+        (( size <= 268435456 )) || fail 'Oversized CLI'
+        if [[ "$os" == darwin ]]; then
+          sum=$(shasum -a 256 < "$cli")
+        else
+          sum=$(sha256sum < "$cli")
+        fi
+        [[ "${sum%% *}" == "$CLI_SHA256" ]] || fail 'CLI SHA-256 mismatch'
+        chmod 500 "$cli"
+        report="$dir/report.json"
+        if [[ "$os" == windows ]]; then
+          report=$(cygpath -aw "$report")
+          export MSYS2_ARG_CONV_EXCL='*'
+        fi
+        "$cli" --version > "$dir/version" 2>&1 || fail 'Cannot query CLI version'
+        IFS=' ' read -r name label token rest < "$dir/version" || fail 'Missing CLI version'
+        [[ "$name" == smokepod && "$label" == version && "$token" == "$CLI_VERSION" ]] ||
+          fail 'CLI version mismatch'
+        "$cli" check --help > "$dir/help" 2>&1 && grep -q 'smokepod check' "$dir/help" ||
+          fail 'CLI does not support check'
+
+        status=0
+        "$cli" check --suite "$SUITE" --target "$TARGET" --json > "$dir/report.json" 2> "$dir/stderr" || status=$?
+        [[ -f "$dir/report.json" && ! -L "$dir/report.json" && -s "$dir/report.json" ]] || fail 'Missing report'
+        printf 'report-path=%s\n' "$report" >> "$GITHUB_OUTPUT" || fail 'Cannot set report-path'
+        "$cli" action-summary "$report" "$SUITE" "$TARGET" "$status" > "$dir/summary.md" 2>> "$dir/stderr" ||
+          fail 'Invalid check report or summary failure'
+        [[ -s "$dir/summary.md" ]] || fail 'Empty summary'
+        size=$(wc -c < "$dir/summary.md")
+        (( size < 1048576 )) || fail 'Oversized summary'
+        cat "$dir/summary.md" >> "$GITHUB_STEP_SUMMARY" || fail 'Cannot write step summary'
+        printf 'check-status=%s\n' "$status" >> "$GITHUB_OUTPUT" || fail 'Cannot set check-status'
+        exit "$status"
+
     - name: Install smokepod
-      if: ${{ inputs.install != 'false' }}
+      if: ${{ inputs.mode != 'check' && inputs.install != 'false' }}
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
@@ -132,6 +259,7 @@ runs:
         "${RUNNER_TEMP}/smokepod-bin/smokepod${ext}" --version
 
     - name: Run smokepod
+      if: ${{ inputs.mode != 'check' }}
       shell: bash
       env:
         INPUT_MODE: ${{ inputs.mode }}

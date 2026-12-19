@@ -93,3 +93,8 @@ test('spawns the binary from a platform package in node_modules', async () => {
     assert.equal(result.stderr, '');
   });
 });
+
+test('README links do not point outside the published npm package', async () => {
+  const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+  assert.doesNotMatch(readme, /\]\(\.\.\//);
+});

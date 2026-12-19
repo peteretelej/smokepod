@@ -18,19 +18,7 @@ func testdataPath(name string) string {
 }
 
 func newTestApp() *cli.Command {
-	return &cli.Command{
-		Name:    "smokepod",
-		Version: smokepod.VersionString(),
-		Commands: []*cli.Command{
-			initCommand(),
-			runCommand(),
-			validateCommand(),
-			recordCommand(),
-			verifyCommand(),
-			updateCommand(),
-			probeCommand(),
-		},
-	}
+	return rootCommand(&exactRun{})
 }
 
 func init() {

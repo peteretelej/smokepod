@@ -1,7 +1,4 @@
-# Smokepod parity grader demo: two test rows, no LLM needed. The echo
-# provider just echoes the candidate path; the python assertion does the
-# grading. Row 1 (reference) passes, row 2 (candidate) fails at parity.
-description: smokepod parity grader demo
+description: smokepod check demo
 
 prompts:
   - "{{smokepod_target}}"
@@ -9,18 +6,15 @@ prompts:
 providers:
   - echo
 
+defaultTest:
+  assert:
+    - type: python
+      value: file://smokepod_assert.py
+
 tests:
   - vars:
       smokepod_target: ../demo/app.sh
-      smokepod_tests: ../demo/tests
-      smokepod_fixtures: ../demo/fixtures
-    assert:
-      - type: python
-        value: file://smokepod_assert.py
+      smokepod_suite: ../demo/suite.json
   - vars:
       smokepod_target: ../demo/app_candidate.sh
-      smokepod_tests: ../demo/tests
-      smokepod_fixtures: ../demo/fixtures
-    assert:
-      - type: python
-        value: file://smokepod_assert.py
+      smokepod_suite: ../demo/suite.json

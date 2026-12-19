@@ -2,6 +2,7 @@ package runners
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,9 +14,12 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if err := exec.Command("docker", "info").Run(); err != nil {
-		fmt.Fprintln(os.Stderr, "FAIL: docker is required - start Docker Desktop or Docker daemon to run tests")
-		os.Exit(1)
+	flag.Parse()
+	if !testing.Short() {
+		if err := exec.Command("docker", "info").Run(); err != nil {
+			fmt.Fprintln(os.Stderr, "FAIL: docker is required - start Docker Desktop or Docker daemon to run tests")
+			os.Exit(1)
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -30,6 +34,9 @@ type testContainer struct {
 
 func setupTestContainer(t *testing.T) (*testContainer, context.Context, context.CancelFunc) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping Docker test in short mode")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 

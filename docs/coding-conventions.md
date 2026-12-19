@@ -15,7 +15,7 @@ dev loop live in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 - `cmd/smokepod/main.go` stays a thin shell: command wiring, flags,
   output rendering, exit codes. Behavioral flows live as exported
-  entry points in `pkg/smokepod` (`Record`, `Verify`, `PlanUpdate`/
+  entry points in `pkg/smokepod` (`Check`, `Draft`, `ValidateReports`, `Record`, `Verify`, `PlanUpdate`/
   `Apply`, `Init`) so the GitHub Action and the `verify --json`
   contract share one implementation. Do not add new logic inline in
   command handlers.
@@ -30,9 +30,10 @@ dev loop live in [CONTRIBUTING.md](../CONTRIBUTING.md).
   go through the record/update flows only, never ad hoc. Verify keeps
   its CI guards (`CI` env refusal for non-updating record; update
   never approves changes in CI).
-- `verify --json` is a machine contract consumed by the eval adapters;
-  additive fields only, and graders treat a non-empty `drift[]` as
-  failure. See [evals.md](evals.md).
+- `check --json` and `reports --json` are versioned contracts. Keep the
+  [eval adapters](evals.md) and Action aligned with package validation.
+  Preserve `verify --json` separately with additive fields only. Its
+  consumers must still reject nonempty `drift[]`.
 - Public repo: keep examples generic; never reference private
   infrastructure in code, docs, or commit messages.
 

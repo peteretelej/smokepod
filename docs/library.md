@@ -2,38 +2,67 @@
 
 Smokepod can be used as a Go library for programmatic test execution.
 
-## Installation
+## Check an executable
 
-```bash
-go get github.com/peteretelej/smokepod
-```
-
-## Quick Start
+Use a module revision with the `Check` API. The v1.2.0 release predates
+it. The following function returns the report to its caller even if
+the last case could not finish.
 
 ```go
-package main
+package checks
 
 import (
     "context"
     "fmt"
-    "log"
 
     "github.com/peteretelej/smokepod/pkg/smokepod"
 )
 
-func main() {
-    result, err := smokepod.RunFile(context.Background(), "smokepod.yaml")
+func run(ctx context.Context) (smokepod.Report, error) {
+    report, err := smokepod.Check(ctx, smokepod.CheckOptions{
+        Suite: "smoke", Target: "./myapp", Case: "import.missing",
+    })
     if err != nil {
-        log.Fatal(err)
+        return report, fmt.Errorf("running check: %w", err)
     }
-
-    fmt.Printf("Tests passed: %v\n", result.Passed)
-    fmt.Printf("Summary: %d passed, %d failed\n",
-        result.Summary.Passed, result.Summary.Failed)
+    if !report.Passed() {
+        return report, fmt.Errorf("one or more checks failed")
+    }
+    return report, nil
 }
 ```
 
-## API Reference
+Inspect `report.Results` even when `err` is non-nil. Each completed
+result has a status and differences. Run errors are in `report.Errors`.
+For a matrix, pass independent run requests and report paths to
+[`ValidateReports`](reference/check.md#validate-a-set-of-reports).
+Check its error and then `set.Passed()`.
+
+Use an empty `Case` to run every eligible case. Pass a context with the
+caller’s deadline or cancellation signal. Check returns a nil error for
+completed mismatches. Use `errors.As` with `*smokepod.UsageError` to
+distinguish an invalid invocation from an execution error. The
+[suite and report reference](reference/check.md) describes limits,
+platform support, trust requirements and the JSON fields.
+
+## Record a draft
+
+```go
+report, err := smokepod.Draft(ctx, smokepod.DraftOptions{
+    Target: "./myapp", Case: "greet", Out: "proposal",
+    Args: []string{"greet", "world"},
+})
+```
+
+For an existing case supply `Suite` and leave `Args` nil. For zero
+literal arguments supply `[]string{}`. A nil error means a new suite
+was published. The report describes differences against the original
+case or the empty defaults, including file effects excluded from the
+recording. Review it before adopting the draft.
+
+## YAML and transcript APIs
+
+See the [RunFile example](../examples/library-usage/) for a complete program.
 
 ### Running Tests
 

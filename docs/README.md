@@ -3,23 +3,29 @@
 Durable documentation, one concern per page. Each page serves one reader
 job: guides get a task done, references describe contracts and surfaces.
 
+Start with the [import example](../examples/check/), the
+[JSON suite schema](../schemas/suite.schema.json) and
+[check reference](reference/check.md). For an existing project, see
+[migration and rollback](migration.md).
+
 How-to guides:
 
 - [init.md](init.md): scaffold a test and record its
   baseline with `smokepod init`
-- [agent-integration.md](agent-integration.md): run the
-  guardrail loop with coding agents: the skill, hook recipes, contract
+- [agent-integration.md](agent-integration.md): read check reports with coding agents
+  and keep existing transcript hooks
 - [evals.md](evals.md): use smokepod as a grader in
   promptfoo and Inspect AI evals
 - [sandboxes.md](sandboxes.md): check sandboxed agents
   for parity with the conformance battery
 - [playwright.md](playwright.md): browser smoke tests
   with Playwright in Docker
-- [library.md](library.md): drive record/verify from Go
-  code
+- [library.md](library.md) covers check, draft and the existing Go flows
 
 Reference:
 
+- [reference/check.md](reference/check.md) covers check and draft, JSON
+  suites, native MCP sessions, file expectations, execution limits and reports
 - [reference/test-format.md](reference/test-format.md): the full
   `.test` file syntax: sections, commands, matching, directives
 - [reference/config-reference.md](reference/config-reference.md): all

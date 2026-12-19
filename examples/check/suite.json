@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "import.missing",
+      "args": ["--fromfile", "missing", "-o", "report"],
+      "input": {"report": "saved\n"},
+      "expect": {"exit": 1, "stderr": "missing input\n"}
+    }
+  ]
+}

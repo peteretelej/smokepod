@@ -30,11 +30,26 @@ const (
 )
 
 func main() {
-	cmd := &cli.Command{
+	var exact exactRun
+	cmd := rootCommand(&exact)
+	if len(os.Args) > 1 && (os.Args[1] == "check" || os.Args[1] == "draft" || os.Args[1] == "reports") {
+		os.Exit(exact.run(cmd, os.Args))
+	}
+	if err := cmd.Run(context.Background(), os.Args); err != nil {
+		os.Exit(exitRuntimeError)
+	}
+}
+
+func rootCommand(exact *exactRun) *cli.Command {
+	return &cli.Command{
 		Name:    "smokepod",
 		Usage:   "Smoke test runner for CLI and containerized applications",
 		Version: smokepod.VersionString(),
 		Commands: []*cli.Command{
+			exact.command("check"),
+			exact.command("draft"),
+			exact.reportsCommand(),
+			summaryCommand(),
 			initCommand(),
 			runCommand(),
 			validateCommand(),
@@ -45,9 +60,6 @@ func main() {
 		},
 	}
 
-	if err := cmd.Run(context.Background(), os.Args); err != nil {
-		os.Exit(exitRuntimeError)
-	}
 }
 
 func runCommand() *cli.Command {

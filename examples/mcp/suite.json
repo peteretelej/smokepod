@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "restore.older",
+      "input": { "price.txt": "price=1\n" },
+      "steps": [
+        {
+          "call": "edit_content",
+          "arguments": {
+            "absolute_file_path": { "path": "price.txt" },
+            "changes": [{ "search": "price=1", "replace": "price=2" }]
+          },
+          "expect": { "files": { "price.txt": "price=2\n" } },
+          "capture": {
+            "first": { "from": "/content/0/text", "match": "^committed=true backup_id=([^ ]+) ", "group": 1 }
+          }
+        },
+        {
+          "call": "edit_content",
+          "arguments": {
+            "absolute_file_path": { "path": "price.txt" },
+            "changes": [{ "search": "price=2", "replace": "price=3" }]
+          },
+          "expect": { "files": { "price.txt": "price=3\n" } },
+          "capture": {
+            "second": { "from": "/content/0/text", "match": "^committed=true backup_id=([^ ]+) ", "group": 1 }
+          }
+        },
+        { "restart": true },
+        {
+          "call": "revert_edit",
+          "arguments": {
+            "absolute_file_path": { "path": "price.txt" },
+            "backup_id": { "ref": "first" }
+          },
+          "expect": { "files": { "price.txt": "price=1\n" } }
+        }
+      ]
+    }
+  ]
+}
