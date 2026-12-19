@@ -34,8 +34,9 @@ func validArguments(path string, args []string) bool {
 }
 
 func launchOwned(path string, args []string, attr *os.ProcAttr) (*ownedProcess, error) {
-	// Go closes its own descriptors on exec. Refuse descriptors inherited
-	// without that protection from the embedding process.
+	// Go marks its own descriptors close-on-exec, but parent shells and CI
+	// runners routinely pass inherited fds >= 3 without FD_CLOEXEC. Mark them
+	// close-on-exec so targets never inherit host descriptors.
 	fdDir := "/proc/self/fd"
 	if runtime.GOOS == "darwin" {
 		fdDir = "/dev/fd"
@@ -57,7 +58,9 @@ func launchOwned(path string, args []string, attr *os.ProcAttr) (*ownedProcess, 
 			return nil, err
 		}
 		if flags&unix.FD_CLOEXEC == 0 {
-			return nil, fmt.Errorf("inheritable descriptor %d", n)
+			if _, err := unix.FcntlInt(uintptr(n), unix.F_SETFD, flags|unix.FD_CLOEXEC); err != nil && !errors.Is(err, unix.EBADF) {
+				return nil, fmt.Errorf("close-on-exec descriptor %d: %w", n, err)
+			}
 		}
 	}
 	attr.Sys = &syscall.SysProcAttr{Setpgid: true}

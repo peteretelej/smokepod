@@ -198,7 +198,7 @@ jobs:
           CAUGHT: ${{ steps.negative.outcome == 'failure' && steps.negative.outputs.check-status == '1' }}
         run: |
           set -euo pipefail
-          [[ "$OK" == true && "$MCP_OK" == true && "$CAUGHT" == true ]]
+          [[ "$OK" == true && "$MCP_OK" == true && "$CAUGHT" == true ]] || exit 1
           node <<'JS'
           const fs = require('node:fs')
           const path = require('node:path')
@@ -285,7 +285,7 @@ jobs:
           diff -qr examples/check bundle/suite
           diff -q pkg/smokepod/testdata/mcp/suite.json bundle/mcp/suite.json
           for sha in "$LINUX" "$WINDOWS" "$DARWIN" "$MCP_LINUX" "$MCP_WINDOWS" "$MCP_DARWIN"; do
-            [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+            [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || exit 1
           done
           cat > expected.json <<JSON
           {"version":1,"runs":[

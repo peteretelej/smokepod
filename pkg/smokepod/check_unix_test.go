@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func assertStopped(t *testing.T, pid int) {
@@ -72,5 +74,30 @@ func TestCheckUnsafeFiles(t *testing.T) {
 	}
 	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "private contents" {
 		t.Fatal("external sentinel changed")
+	}
+}
+
+func TestCheckMarksInheritedDescriptorsCloseOnExec(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	defer func() { _ = w.Close() }()
+	flags, err := unix.FcntlInt(r.Fd(), unix.F_GETFD, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unix.FcntlInt(r.Fd(), unix.F_SETFD, flags&^unix.FD_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	target := checkTarget(t, "")
+	report := checked(t, target, checkSuite(t, `{"id":"ok","args":[]}`))
+	if !report.Passed() {
+		t.Fatalf("expected pass with inherited non-CLOEXEC fd, got %+v", report)
+	}
+	after, err := unix.FcntlInt(r.Fd(), unix.F_GETFD, 0)
+	if err != nil || after&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("expected FD_CLOEXEC to be set on descriptor %d, flags=%#x err=%v", r.Fd(), after, err)
 	}
 }

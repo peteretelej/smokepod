@@ -346,8 +346,9 @@ dependent steps and leaves partial evidence for the failed step.
 The report retains a complete reply received within the limit even
 if the next message is truncated or exceeds the limit.
 
-Unix uses a dedicated process group and checks for inheritable file
-descriptors. Keep other descriptors close-on-exec. Windows requires job
+Unix uses a dedicated process group and marks extra file descriptors
+close-on-exec before launch so inherited parent descriptors do not leak
+to the target. Windows requires job
 assignment at process creation. These controls cover ordinary local
 programs. They do not isolate a hostile process with the same account,
 access to the host or the ability to escape the group. Use a separate
