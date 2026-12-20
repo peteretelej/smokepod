@@ -139,10 +139,10 @@ For a released version pin the Action to its reviewed full 40-character
 commit SHA in `uses`. Separately pin the matching CLI version and each
 platform's SHA-256 from reviewed build evidence. Verify these values
 outside the download path. A checksum from the same mutable release
-cannot establish that trust. There is no published check Action pin for
-this revision yet.
+cannot establish that trust. See [Check a pull request](../pull-request-checks.md)
+for the v1.4.0 pin and separate correctness and comparison jobs.
 
-Until release, a trusted workflow can check out the reviewed wrapper
+A trusted workflow can also check out the reviewed wrapper
 into `tools` and call `uses: ./tools` with a separately verified CLI.
 This fragment assumes protected variables holding the reviewed full
 commit IDs, exact version and Linux CLI digest. Prepare the CLI at

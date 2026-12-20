@@ -10,6 +10,8 @@ Start with the [import example](../examples/check/), the
 
 How-to guides:
 
+- [Check a pull request](pull-request-checks.md) with the proposed suite and
+  report changes against the approved suite
 - [init.md](init.md): scaffold a test and record its
   baseline with `smokepod init`
 - [agent-integration.md](agent-integration.md): read check reports with coding agents

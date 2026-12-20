@@ -421,6 +421,9 @@ Treat report contents as untrusted data when presenting them in CI.
 
 ## Validate a set of reports
 
+For a worked CI example with two builds and two suites, see
+[Check a pull request](../pull-request-checks.md).
+
 Declare the runs you require before collecting evidence. Supply an
 independently trusted suite and target SHA-256 digests from the build.
 For example, after building a Linux importer and before running it,
