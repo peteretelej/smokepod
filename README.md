@@ -1,69 +1,56 @@
 # Smokepod
 
-Smokepod checks a command-line program or a Model Context Protocol (MCP) server against expected output, exit codes and file changes.
+**Smokepod runs regression tests against command-line interfaces (CLIs) and Model Context Protocol (MCP) servers.**
 
-[![CI](https://github.com/peteretelej/smokepod/actions/workflows/ci.yml/badge.svg)](https://github.com/peteretelej/smokepod/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/smokepod)](https://www.npmjs.com/package/smokepod)
-[![Go Reference](https://pkg.go.dev/badge/github.com/peteretelej/smokepod.svg)](https://pkg.go.dev/github.com/peteretelej/smokepod)
+[![CI](https://github.com/peteretelej/smokepod/actions/workflows/ci.yml/badge.svg)](https://github.com/peteretelej/smokepod/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/smokepod)](https://www.npmjs.com/package/smokepod) [![Go Reference](https://pkg.go.dev/badge/github.com/peteretelej/smokepod.svg)](https://pkg.go.dev/github.com/peteretelej/smokepod)
 
-## Check a program
+CLI tests compare stdout, stderr, and exit codes. MCP tests verify tool
+responses across calls and server restarts. Both can check file contents
+and deletions.
 
-An importer should report a missing input without truncating an existing
-file. Start with [this suite](examples/check/suite.json), even if the
-program already has the bug.
+## Quick Start
 
-```json
-{
-  "version": 1,
-  "cases": [{
-    "id": "import.missing",
-    "args": ["--fromfile", "missing", "-o", "report"],
-    "input": {"report": "saved\n"},
-    "expect": {"exit": 1, "stderr": "missing input\n"}
-  }]
-}
-```
-
-From the root of this source revision with Go 1.27, build the CLI and a
-working importer. These filenames work on Windows, Linux and macOS.
+Use Node.js 20+ and the path to your executable. This example tests
+[Tree](https://github.com/peteretelej/tree) at `./tree` (`./tree.exe` on Windows).
 
 ```sh
-go build -o smokepod.exe ./cmd/smokepod
-go build -o importer.exe ./pkg/smokepod/testdata/check
-./smokepod.exe check --suite examples/check --target ./importer.exe
+npm install --save-dev smokepod
+
+# Run ./tree --version and generate smoke/suite.json
+npx smokepod draft --target ./tree --case version --out smoke -- --version
 ```
 
-Expect `pass import.missing`. The importer exits 1 as required. Arguments
-are literal, stdout defaults to empty and every input must survive byte
-for byte unless you specify a rewrite or deletion. The [broken importer](examples/check/)
-prints the same diagnostic but fails on `files/report`.
-
-For your own program, save a [suite](docs/reference/check.md) as
-`smoke/suite.json` and use a build that supports `check`. Use the exact
-executable path, including `.exe` on Windows.
+Review the expected results in `smoke/suite.json` before committing it.
+You can also [write the tests directly](https://github.com/peteretelej/smokepod/blob/main/docs/reference/check.md#json-suites).
 
 ```sh
-smokepod check --suite smoke --target ./myapp
-smokepod check --suite smoke --target ./myapp --case import.missing --json
+# Run the suite after each build
+npx smokepod check --suite smoke --target ./tree
+# pass version
 ```
 
-Exit 0 means every selected case passed. Exit 1 means a mismatch, 2 a
-configuration error and 3 a run error. Check the exit code and the
-[versioned report](docs/reference/check.md#results) together.
+Use `--case` to select a single test and `--json` for a machine-readable
+[report](https://github.com/peteretelej/smokepod/blob/main/docs/reference/check.md#results).
 
-## Next steps
+## Examples
 
-- [JSON schema](schemas/suite.schema.json) and [draft recording](docs/reference/check.md#record-an-editable-draft). Review recorded output against the intended behavior before adopting it.
-- [MCP example](examples/mcp/) for ordered calls, restart and restore.
-- [GitHub Action](docs/reference/github-action.md) for pinned verification and platform reports. Keep trusted tests and evidence isolated from untrusted builds.
-- [Coding agents](docs/agent-integration.md), [promptfoo and Inspect](examples/evals/) and [Go library](docs/library.md).
+| Project | Coverage | Smokepod 1.4.0 results | Configuration |
+| --- | --- | --- | --- |
+| Tree (CLI) | Directory listings, filters, exit codes, and file changes | [Linux · 214/214 passed](https://github.com/peteretelej/tree/actions/runs/50563412715/job/156018878769) | [Core tests](https://github.com/peteretelej/tree/blob/bab56d0e5ace3cd7f2f8c2b1acaada112a16743f/smoke/suite.json) · [Linux tests](https://github.com/peteretelej/tree/blob/bab56d0e5ace3cd7f2f8c2b1acaada112a16743f/smoke/linux/suite.json) · [Workflow](https://github.com/peteretelej/tree/blob/bab56d0e5ace3cd7f2f8c2b1acaada112a16743f/.github/workflows/smokepod.yml) |
+| Largefile (MCP) | Search, edits, and backup restoration after a server restart | [Linux · 21/21 passed](https://github.com/peteretelej/largefile/actions/runs/50563220729/job/156018304963) · [Windows · 21/21 passed](https://github.com/peteretelej/largefile/actions/runs/50563220729/job/156018305013) | [Tests](https://github.com/peteretelej/largefile/blob/263ff0d2e343c84230c228b7074a8648f9f4919f/smoke/v2/suite.json) · [Workflow](https://github.com/peteretelej/largefile/blob/263ff0d2e343c84230c228b7074a8648f9f4919f/.github/workflows/smokepod.yml) |
 
-## Existing projects
+## GitHub Actions
 
-The v1.2.0 CLI supports the [snapshot workflow](docs/init.md).
-Keep using `verify` for shell transcripts and `run` for Docker or Playwright
-configurations. [Migration and rollback](docs/migration.md) covers prior
-pins and how to add checks alongside existing tests. A recorded snapshot
-can preserve a bug.
+Use the [Smokepod action](https://github.com/peteretelej/smokepod/blob/main/docs/reference/github-action.md) to run a committed suite against a build
+and publish the results in the job summary.
 
-[Documentation](docs/README.md) · [Examples](examples/README.md) · [Contributing](CONTRIBUTING.md) · [Apache 2.0](LICENSE)
+## Coding agents
+
+Install the [Smokepod skill](https://github.com/peteretelej/smokepod/blob/main/docs/agent-integration.md) to run checks before and after code
+changes and report mismatches for review.
+
+```sh
+npx skills add peteretelej/smokepod
+```
+
+[Documentation](https://github.com/peteretelej/smokepod/blob/main/docs/README.md) · [Examples](https://github.com/peteretelej/smokepod/blob/main/examples/README.md) · [Snapshot tests](https://github.com/peteretelej/smokepod/blob/main/docs/migration.md) · [Go library](https://github.com/peteretelej/smokepod/blob/main/docs/library.md) · [Contributing](https://github.com/peteretelej/smokepod/blob/main/CONTRIBUTING.md) · [Apache 2.0](https://github.com/peteretelej/smokepod/blob/main/LICENSE)
