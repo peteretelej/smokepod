@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -159,6 +160,28 @@ func TestCLI_ReportsIntegrity(t *testing.T) {
 			t.Fatal("missing stopped step or final files")
 		}
 		collect(t, stopped, 1)
+	})
+	t.Run("checkpoint and final file order", func(t *testing.T) {
+		const session = `{"id":"both","input":{"report":"kept"},"expect":{"files":{"report":"changed"}},"steps":[
+			{"call":"echo","arguments":{},"expect":{"files":{"report":"other"}}},
+			{"call":"echo","arguments":{},"expect":{}}]}`
+		r := check(t, peer, session, 1)
+		if len(r.Results[0].Differences) != 2 {
+			t.Fatal(r.Results[0].Differences)
+		}
+		for range 2 {
+			x := exactRun{set: collect(t, r, 1)}
+			for _, out := range []string{renderReports(x.set), x.shortSummary(1)} {
+				if !strings.Contains(out, "step 1 of 2 · echo · 1 unrun") {
+					t.Fatal(out)
+				}
+			}
+			slices.Reverse(r.Results[0].Differences)
+		}
+		fileOnly := check(t, peer, strings.Replace(session, `"other"`, `"kept"`, 1), 1)
+		if out := renderReports(collect(t, fileOnly, 1)); !strings.Contains(out, "files/report") || strings.Contains(out, "step ") {
+			t.Fatal(out)
+		}
 	})
 	t.Run("mixed configuration and cleanup summary status", func(t *testing.T) {
 		target := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "")

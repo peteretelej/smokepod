@@ -30,6 +30,10 @@ type exactRun struct {
 	set     smokepod.ReportSet
 }
 
+func summaryFlag() cli.Flag {
+	return &cli.BoolFlag{Name: "summary", Usage: "With --json, also print a short summary to stderr", OnlyOnce: true}
+}
+
 func (x *exactRun) command(name string) *cli.Command {
 	cmd := &cli.Command{
 		Name: name, Usage: "Check literal commands or MCP sessions against a native executable",
@@ -46,12 +50,17 @@ func (x *exactRun) command(name string) *cli.Command {
 		cmd.Usage = "Record one literal command in a new directory"
 		cmd.ArgsUsage = "--target PATH --case ID --out DIR (--suite PATH | -- [arguments...])"
 		cmd.Flags = append(cmd.Flags, &cli.StringFlag{Name: "out", Usage: "Fresh destination outside the suite", OnlyOnce: true})
+	} else {
+		cmd.Flags = append(cmd.Flags, summaryFlag())
 	}
 	return cmd
 }
 
 func (x *exactRun) action(ctx context.Context, cmd *cli.Command) error {
 	x.machine = cmd.Bool("json")
+	if cmd.Name == "check" && cmd.Bool("summary") && !x.machine {
+		return fmt.Errorf("--summary requires --json")
+	}
 	if !x.active {
 		return fmt.Errorf("use smokepod %s directly", cmd.Name)
 	}
@@ -109,7 +118,7 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 	code := exitSuccess
 	if x.report.Version == 0 && x.set.Version == 0 {
 		cmd := root.Command(args[1])
-		x.machine = cmd.Bool("json") || earlyJSON(cmd, args[2:])
+		x.machine = cmd.Bool("json") || earlyBool(cmd, args[2:], "json")
 		if err == nil && !x.machine && help.Len() != 0 {
 			return writeCheck(help.Bytes(), exitSuccess)
 		}
@@ -144,7 +153,17 @@ func (x *exactRun) run(root *cli.Command, args []string) int {
 			fmt.Fprintln(os.Stderr, "cannot encode report:", err)
 			return exitRuntimeError
 		}
-		return writeCheck(append(data, '\n'), code)
+		if writeCheck(append(data, '\n'), exitSuccess) != exitSuccess {
+			return exitRuntimeError
+		}
+		cmd := root.Command(args[1])
+		if args[1] != "draft" && (cmd.Bool("summary") || code == exitConfigError && earlyBool(cmd, args[2:], "summary")) {
+			_, err := os.Stderr.WriteString(x.shortSummary(code))
+			if errors.Join(err, os.Stderr.Close()) != nil {
+				return exitRuntimeError
+			}
+		}
+		return code
 	}
 	return writeCheck([]byte(x.render(args[1])), code)
 }
@@ -168,9 +187,9 @@ func draftSeparator(cmd *cli.Command, args []string) int {
 	return -1
 }
 
-// A parse error can stop urfave before a later JSON flag. Skip values
+// A parse error can stop urfave before a later output flag. Skip values
 // consumed by string flags, even if the value looks like another flag.
-func earlyJSON(cmd *cli.Command, args []string) bool {
+func earlyBool(cmd *cli.Command, args []string, flagName string) bool {
 	for i := 0; i < len(args); i++ {
 		arg, flag := strings.CutPrefix(strings.TrimSpace(args[i]), "-")
 		if !flag {
@@ -180,9 +199,9 @@ func earlyJSON(cmd *cli.Command, args []string) bool {
 			break
 		}
 		name, value, assigned := strings.Cut(strings.TrimPrefix(arg, "-"), "=")
-		if name == "json" {
+		if name == flagName {
 			enabled, err := strconv.ParseBool(value)
-			if err != nil || enabled {
+			if enabled || err != nil && (flagName == "json" || !assigned) {
 				return true
 			}
 		} else if _, ok := cmd.Value(name).(string); (ok || cmd.Name == "reports" && name == "report") && !assigned {
@@ -233,8 +252,22 @@ func describe(e smokepod.Evidence) string {
 
 func (x *exactRun) render(command string) string {
 	var out strings.Builder
-	for _, result := range x.report.Results {
-		if command == "check" {
+	var v checkView
+	complete := command == "check" && len(x.report.Errors) == 0
+	if complete {
+		v = newCheckView(x.report, x.opts)
+		fmt.Fprintln(&out, v.totals())
+	}
+	for _, problem := range x.report.Errors {
+		if problem.Case != nil {
+			fmt.Fprintf(&out, "%s ", problem.Case.ID)
+		}
+		fmt.Fprintf(&out, "%s error %q\n", problem.Stage, problem.Message)
+	}
+	for i, result := range x.report.Results {
+		if complete && result.Status == "fail" {
+			fmt.Fprintln(&out, v.caseLabel(i))
+		} else if command == "check" {
 			fmt.Fprintf(&out, "%s %s\n", result.Status, result.ID)
 		} else {
 			fmt.Fprintf(&out, "observed %s, exit %d\n", result.ID, *result.Exit)
@@ -251,23 +284,16 @@ func (x *exactRun) render(command string) string {
 			}
 			fmt.Fprintf(&out, "  %s%s expected %s, observed %s\n", prefix, field, describe(d.Expected), describe(d.Actual))
 		}
-		if m := result.MCP; m != nil && m.Unrun != 0 {
+		if m := result.MCP; !complete && m != nil && m.Unrun != 0 {
 			fmt.Fprintf(&out, "  stopped after step %d, %d unrun\n", len(m.Steps), m.Unrun)
 		}
 	}
-	for _, problem := range x.report.Errors {
-		if problem.Case != nil {
-			fmt.Fprintf(&out, "%s ", problem.Case.ID)
+	if v.failed != 0 {
+		v.reruns(&out)
+	} else if command == "check" && !complete {
+		if hint := rerunHint(x.opts, x.opts.Case); hint != "" {
+			fmt.Fprintln(&out, "rerun:", hint)
 		}
-		fmt.Fprintf(&out, "%s error %q\n", problem.Stage, problem.Message)
-	}
-	if command == "check" && !x.report.Passed() && x.opts.Suite != "" && x.opts.Target != "" &&
-		printableHint(x.opts.Suite) && printableHint(x.opts.Target) && printableHint(x.opts.Case) {
-		fmt.Fprintf(&out, "rerun: smokepod check --suite %s --target %s", localQuote(x.opts.Suite), localQuote(x.opts.Target))
-		if x.opts.Case != "" {
-			fmt.Fprintf(&out, " --case %s", localQuote(x.opts.Case))
-		}
-		out.WriteByte('\n')
 	}
 	if command == "draft" && len(x.report.Errors) == 0 {
 		fmt.Fprintf(&out, "wrote editable draft in %q\n", x.out)

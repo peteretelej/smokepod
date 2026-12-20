@@ -302,14 +302,23 @@ jobs:
           ]}
           JSON
           go build -o collector ./cmd/smokepod
+          cli_status=0
+          mcp_status=0
           ./collector reports --suite bundle/suite --expected expected.json \
             --report evidence/positive-linux/report.json \
             --report evidence/positive-windows/report.json \
-            --report evidence/positive-darwin/report.json --json > reports.json
+            --report evidence/positive-darwin/report.json \
+            --json --summary > reports.json || cli_status=$?
           ./collector reports --suite bundle/mcp --expected mcp-expected.json \
             --report evidence/mcp-linux/report.json \
             --report evidence/mcp-windows/report.json \
-            --report evidence/mcp-darwin/report.json --json > mcp-reports.json
+            --report evidence/mcp-darwin/report.json \
+            --json --summary > mcp-reports.json || mcp_status=$?
+          printf 'CLI collector exited %d, MCP collector exited %d\n' "$cli_status" "$mcp_status"
+          if (( cli_status != 0 )); then
+            exit "$cli_status"
+          fi
+          exit "$mcp_status"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always() && hashFiles('reports.json') != ''
         with:

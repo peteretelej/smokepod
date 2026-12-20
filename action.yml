@@ -10,6 +10,11 @@ inputs:
     required: true
   suite:
     description: 'Suite directory or JSON file for check'
+  log-previews:
+    description: 'Include escaped argument and value previews in the check step log'
+    default: 'false'
+  rerun-command:
+    description: 'Optional project command to display in the check summary, never executed'
   cli-version:
     description: 'Exact CLI release version without v for check'
   cli-sha256:
@@ -76,6 +81,8 @@ runs:
         CLI_PATH: ${{ inputs.cli-path }}
         CLI_VERSION: ${{ inputs.cli-version }}
         CLI_SHA256: ${{ inputs.cli-sha256 }}
+        SMOKEPOD_LOG_PREVIEWS: ${{ inputs.log-previews }}
+        SMOKEPOD_RERUN_COMMAND: ${{ inputs.rerun-command }}
         LEGACY_PATHS: ${{ inputs.target-args }}${{ inputs.tests }}${{ inputs.fixtures }}${{ inputs.config }}${{ inputs.timeout }}${{ inputs.run }}
         TARGET_MODE: ${{ inputs.target-mode }}
         INSTALL: ${{ inputs.install }}
@@ -89,6 +96,8 @@ runs:
         umask 077
         fail() { printf '%s\n' "$1" >&2; exit 3; }
         [[ "$MODE" == check && -n "$SUITE" && -n "$TARGET" ]] || fail 'Provide mode check, suite and target'
+        [[ "$SMOKEPOD_LOG_PREVIEWS" == true || "$SMOKEPOD_LOG_PREVIEWS" == false ]] || fail 'Set log-previews to true or false'
+        [[ ! "$SMOKEPOD_RERUN_COMMAND" =~ [[:cntrl:]] && ${#SMOKEPOD_RERUN_COMMAND} -le 1024 ]] || fail 'Use a single printable rerun-command up to 1024 bytes'
         [[ -z "$LEGACY_PATHS" && "$TARGET_MODE" == shell && "$INSTALL" == true &&
            "$VERSION" == latest && "$FAIL_FAST" == false && "$JSON" == false ]] ||
           fail 'Omit legacy inputs in check mode'
@@ -167,12 +176,17 @@ runs:
         "$cli" check --suite "$SUITE" --target "$TARGET" --json > "$dir/report.json" 2> "$dir/stderr" || status=$?
         [[ -f "$dir/report.json" && ! -L "$dir/report.json" && -s "$dir/report.json" ]] || fail 'Missing report'
         printf 'report-path=%s\n' "$report" >> "$GITHUB_OUTPUT" || fail 'Cannot set report-path'
-        "$cli" action-summary "$report" "$SUITE" "$TARGET" "$status" > "$dir/summary.md" 2>> "$dir/stderr" ||
+        "$cli" action-summary "$report" "$SUITE" "$TARGET" "$status" > "$dir/summary.md" 2> "$dir/step.log" ||
           fail 'Invalid check report or summary failure'
         [[ -s "$dir/summary.md" ]] || fail 'Empty summary'
         size=$(wc -c < "$dir/summary.md")
         (( size < 1048576 )) || fail 'Oversized summary'
         cat "$dir/summary.md" >> "$GITHUB_STEP_SUMMARY" || fail 'Cannot write step summary'
+        if [[ -s "$dir/step.log" ]]; then
+          cat "$dir/step.log" || fail 'Cannot write check log'
+        elif [[ "$status" != 0 ]]; then
+          printf '%s\n' 'Smokepod check failed. See the job summary for details.'
+        fi
         printf 'check-status=%s\n' "$status" >> "$GITHUB_OUTPUT" || fail 'Cannot set check-status'
         exit "$status"
 

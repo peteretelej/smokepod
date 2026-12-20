@@ -379,6 +379,18 @@ After child cleanup a termination signal can interrupt report delivery.
 If the command already received a cancellation signal, it allows up to
 two seconds to deliver the error report.
 
+For a short CI log and a machine-readable report from the same run,
+use `--json --summary` with `check` or `reports`. The summary goes to
+stderr. It shows up to five distinct differences in suite order, with
+case and field or step details, byte counts where available and a count
+of omitted differences. Run errors take priority over mismatches.
+The summary limits its size and omits output previews. The version 1
+JSON on stdout still includes the previews and every individual result.
+Keep the streams separate and restrict access to the saved report.
+
+`--summary` requires `--json`. Using `--json` alone leaves the summary
+off. Failure to deliver either requested output returns exit 3.
+
 - `os`, `arch`, `suiteDigest`, `planDigest`, `references` and `cases`
   identify the native selection. `target` carries the resolved path
   and SHA-256 of the original. The `references` map and each selected
@@ -421,13 +433,29 @@ printf '{"version":1,"runs":[{"os":"linux","arch":"amd64","sha256":"%s"}]}\n' \
   "${sum%% *}" > expected.json
 ```
 
-Run the check on the corresponding native host and keep the report,
-including when the command fails. Verify it on the collector.
+Run the check on the corresponding native host. This shell script saves
+the report and validates it even if the check fails under `set -e`.
+Only `check` runs the importer. Both summaries go to the log.
 
 ```sh
-smokepod check --suite smoke --target ./importer --json > linux.json
-smokepod reports --suite smoke --expected expected.json --report linux.json --json
+set -eu
+check_status=0
+reports_status=0
+smokepod check --suite smoke --target ./importer \
+  --json --summary > linux.json || check_status=$?
+smokepod reports --suite smoke --expected expected.json --report linux.json \
+  --json --summary > reports.json || reports_status=$?
+printf 'check exited %d, reports exited %d\n' "$check_status" "$reports_status" >&2
+if [ "$check_status" -ne 0 ]; then
+  exit "$check_status"
+fi
+exit "$reports_status"
 ```
+
+Keep both files and both exit codes. The script returns the first
+nonzero status. If you collect multiple suites, capture each collector's
+status separately and fail the job after all collections finish if any
+failed. See the [CLI and MCP collections](../../.github/workflows/ci.yml).
 
 For a matrix, add one object per required run to `runs` and repeat
 `--report` with each file path. A Linux-only request needs no other

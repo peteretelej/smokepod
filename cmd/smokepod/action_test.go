@@ -1,11 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,9 +60,11 @@ func TestAction(t *testing.T) {
 	if data, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build %v: %s", err, data)
 	}
-	target := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "")
+	target := buildCheckCLI(t, "../../pkg/smokepod/testdata/check", "truncate")
+	importSuite := actionFile(t, "../../examples/check/suite.json")
 	mcpPeer := buildCheckCLI(t, "../../pkg/smokepod/testdata/mcp", "")
 	mcpSuite := actionFile(t, "../../pkg/smokepod/testdata/mcp/suite.json")
+	mcpMismatch := strings.NewReplacer("session.echo", "session", `"/restarted": false`, `"/restarted": true`).Replace(mcpSuite)
 	old := buildCheckCLI(t, "./testdata/oldcli", "")
 	hash := func(name string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(actionFile(t, name)))) }
 	sha, oldSHA := hash(cli), hash(old)
@@ -73,7 +75,11 @@ func TestAction(t *testing.T) {
 	suite := filepath.Join(workspace, "test suite.json")
 	const good = `{"version":1,"cases":[{"id":"env","args":["environment"]}]}`
 	const partial = `{"version":1,"cases":[{"id":"env","args":["environment"]},{"id":"over","args":["overflow"]}]}`
-	const mismatch = "{\"version\":1,\"cases\":[{\"id\":\"bad\",\"args\":[\"echo\"],\"stdin\":\"\\n::warning::payload\\n```</pre>\\nATTACK=1\"},{\"id\":\"bytes\",\"args\":[\"binary\"]}]}"
+	mismatch := `{"version":1,"cases":[
+		{"id":"bad","args":["echo"],"expect":{"stdout":"wanted-text"},
+		 "stdin":"\n::warning::payload\n\u0060\u0060\u0060</pre>\nATTACK=1\u001b[0m` + strings.Repeat("x", 128) + `hidden-tail"},
+		{"id":"bytes.binary","args":["binary"]}]}`
+	const rerun = "echo rerun > invoked"
 	bash := "bash"
 	if runtime.GOOS == "windows" {
 		bash = filepath.Join(os.Getenv("ProgramFiles"), "Git", "bin", "bash.exe")
@@ -116,7 +122,12 @@ func TestAction(t *testing.T) {
 		{"legacy install", good, map[string]string{"install": "false"}, 3, "Omit legacy"},
 		{"legacy args", good, map[string]string{"target-args": "--record"}, 3, "Omit legacy"},
 		{"legacy mode", good, map[string]string{"target-mode": "process"}, 3, "Omit legacy"},
+		{"invalid previews", good, map[string]string{"log-previews": "yes"}, 3, "log-previews"},
+		{"multiline rerun", good, map[string]string{"rerun-command": "run\nagain"}, 3, "rerun-command"},
 		{"mismatch", mismatch, nil, 1, ""},
+		{"preview", mismatch, map[string]string{"log-previews": "true"}, 1, ""},
+		{"import", importSuite, map[string]string{"rerun-command": rerun}, 1, ""},
+		{"mcp mismatch", mcpMismatch, map[string]string{"target": mcpPeer}, 1, ""},
 		{"broken suite", "{}", nil, 2, ""},
 		{"partial", partial, nil, 3, ""},
 		{"summary error", good, nil, 3, "Cannot write step summary"},
@@ -170,9 +181,16 @@ func TestAction(t *testing.T) {
 				}
 				cmd.Env = append(cmd.Env, k+"="+v)
 			}
-			log, err := cmd.CombinedOutput()
-			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.code || !bytes.Contains(log, []byte(tc.message)) || bytes.Contains(log, []byte("payload")) {
+			data, err := cmd.CombinedOutput()
+			log := string(data)
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.code || !strings.Contains(log, tc.message) {
 				t.Fatalf("want exit %d, %q, got %v: %.1024s", tc.code, tc.message, err, log)
+			}
+			if strings.Contains(log, "::warning::") || strings.Contains(log, "\x1b") || strings.Contains(log, "\xff") || strings.Contains(log, "hidden-tail") {
+				t.Fatalf("unsafe step log: %.1024q", log)
+			}
+			if tc.name != "preview" && (strings.Contains(log, "payload") || strings.Contains(log, "wanted-text") || strings.Contains(log, "--fromfile")) {
+				t.Fatalf("unexpected preview: %.1024q", log)
 			}
 			if _, err := os.Stat(query); (tc.name == "old") != (err == nil) {
 				t.Fatal("wrong preflight query order", err)
@@ -229,11 +247,33 @@ func TestAction(t *testing.T) {
 			if len(body) >= 1<<20 || body != actionFile(t, filepath.Join(filepath.Dir(name), "summary.md")) || !strings.Contains(body, "smokepod check") || strings.Contains(body, "::warning::") || strings.Contains(body, "```") || strings.Count(body, "</pre>") != 1 {
 				t.Fatal("unsafe or missing summary", body)
 			}
-			if tc.code == 1 {
-				for _, word := range []string{"fail bad", "fail bytes", "expected", "observed", "payload", "\\xff", "&lt;/pre&gt;"} {
-					if !strings.Contains(body, word) {
-						t.Fatalf("missing %s in %s", word, body)
+			require := func(text string, parts ...string) {
+				t.Helper()
+				for _, part := range parts {
+					if !strings.Contains(text, part) {
+						t.Fatalf("missing %q in %q", part, text)
 					}
+				}
+			}
+			switch tc.name {
+			case "partial":
+				require(body, "Reported case over", "execution error")
+				require(log, "execution error")
+				if strings.Contains(log, "over") {
+					t.Fatal("unverified case in log", log)
+				}
+			case "mismatch", "preview":
+				require(body, "fail bad", "fail bytes.binary", "expected", "observed", "payload", "wanted-text", "\\xff", "&lt;/pre&gt;")
+				require(log, "bad", "bytes.binary", "stdout", "4 bytes")
+				if tc.name == "preview" {
+					require(log, "wanted-text", "payload", "\\xff")
+				}
+			case "import":
+				require(log, "import.missing", "files/report", "6 bytes", "0 bytes")
+				require(html.UnescapeString(body), "test suite.json:5", "--case 'import.missing'", "saved", rerun)
+			case "mcp mismatch":
+				for _, text := range []string{log, html.UnescapeString(body)} {
+					require(text, "session", "step 1", "echo", "2 unrun")
 				}
 			}
 		})
